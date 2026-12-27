@@ -81,14 +81,25 @@ pub fn factory_reset() -> Result<()> {
     }
     Err(last)
 }
-pub fn read() -> Result<Picture> {
-    let s = ddc(&["getvcp", "10", "12", "87", "16", "18", "1A", "14"])?;
+fn picture(s: &str) -> Result<Picture> {
     let mut a = [0; 7];
     for i in 0..7 {
-        a[i] = parse(&s, CODES[i])?;
+        a[i] = parse(s, CODES[i])?;
     }
     validate(a)?;
     Ok(a)
+}
+pub fn read() -> Result<Picture> {
+    picture(&ddc(&["getvcp", "10", "12", "87", "16", "18", "1A", "14"])?)
+}
+/// Read power and picture together in one ddcutil invocation for faster refreshes.
+pub fn state() -> Result<Option<Picture>> {
+    let s = ddc(&["getvcp", "D6", "10", "12", "87", "16", "18", "1A", "14"])?;
+    match parse(&s, "D6")? {
+        1 => Ok(Some(picture(&s)?)),
+        2..=5 => Ok(None),
+        _ => Err("Unknown power state".into()),
+    }
 }
 fn validate(a: Picture) -> Result<()> {
     if a.iter().zip(MAX).any(|(x, m)| *x > m) || !PRESETS.iter().any(|p| p.0 == a[6]) {

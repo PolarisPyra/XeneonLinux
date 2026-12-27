@@ -112,7 +112,7 @@ impl Panel {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |s, e: &MouseDownEvent, _, cx| {
-                            if s.busy {
+                            if s.busy && !s.reading {
                                 return;
                             }
                             s.drag = Some(i);

@@ -23,6 +23,36 @@ fn path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".config"))
         .join("xeneonlinux/settings.json")
 }
+/// Last state read from the display, so the controls render immediately on launch.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Cached {
+    picture: Option<Picture>,
+    on: Option<bool>,
+}
+fn cache_path() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache"))
+        .join("xeneonlinux/display.json")
+}
+impl Cached {
+    fn load() -> Self {
+        fs::read(cache_path())
+            .ok()
+            .and_then(|v| serde_json::from_slice(&v).ok())
+            .unwrap_or_default()
+    }
+    fn save(&self) {
+        let p = cache_path();
+        if let Some(dir) = p.parent()
+            && fs::create_dir_all(dir).is_ok()
+            && let Ok(v) = serde_json::to_vec(self)
+        {
+            let _ = fs::write(p, v);
+        }
+    }
+}
 impl Config {
     fn load() -> Self {
         fs::read(path())
@@ -93,17 +123,14 @@ fn run(a: Action) -> Response {
         Action::Reset => device::factory_reset()?,
         _ => (),
     }
-    if device::power()? {
-        device::read().map(Some)
-    } else {
-        Ok(None)
-    }
+    device::state()
 }
 struct Panel {
     dashboard: bool,
     cfg: Config,
     saved: Option<Picture>,
     draft: Picture,
+    cached_picture: Option<Picture>,
     on: Option<bool>,
     busy: bool,
     msg: String,
@@ -111,6 +138,7 @@ struct Panel {
     tx: Sender<Job>,
     seq: u64,
     syncing: bool,
+    reading: bool,
     closing: bool,
     thumb: f32,
     icon: std::sync::Arc<Image>,
@@ -191,7 +219,14 @@ impl Panel {
                                         if !s.busy {
                                             match status {
                                                 Ok(()) => {
+                                                    s.on = Some(true);
                                                     s.saved = Some(s.draft);
+                                                    s.cached_picture = Some(s.draft);
+                                                    Cached {
+                                                        picture: s.cached_picture,
+                                                        on: Some(true),
+                                                    }
+                                                    .save();
                                                     s.msg = "Display updated".into()
                                                 }
                                                 Err(e) => {
@@ -205,23 +240,42 @@ impl Panel {
                                     continue;
                                 }
                             };
+                            let writing = s.syncing;
                             s.busy = false;
+                            s.reading = false;
                             match result {
                                 Ok(opt) => {
                                     s.on = Some(opt.is_some());
-                                    s.saved = opt;
                                     if let Some(p) = opt {
-                                        s.draft = p;
+                                        s.cached_picture = Some(p);
                                     }
-                                    s.msg = if opt.is_some() {
-                                        "Settings read from display"
+                                    if writing {
+                                        // A newer slider write is queued behind this read; keep the user's draft.
+                                        if opt.is_none() {
+                                            s.saved = None;
+                                        }
                                     } else {
-                                        "In standby"
+                                        s.saved = opt;
+                                        if let Some(p) = opt {
+                                            s.draft = p;
+                                        }
+                                        Cached {
+                                            picture: s.cached_picture,
+                                            on: s.on,
+                                        }
+                                        .save();
+                                        s.msg = if opt.is_some() {
+                                            "Settings read from display"
+                                        } else {
+                                            "In standby"
+                                        }
+                                        .into();
                                     }
-                                    .into();
                                 }
                                 Err(e) => {
-                                    s.on = None;
+                                    if !writing {
+                                        s.on = None;
+                                    }
                                     s.msg = e;
                                 }
                             }
@@ -284,18 +338,25 @@ impl Panel {
             }
         })
         .detach();
+        let cached = Cached::load();
         let mut panel = Self {
             dashboard,
             cfg: Config::load(),
-            saved: None,
-            draft: [0; 7],
-            on: None,
+            saved: if cached.on == Some(true) {
+                cached.picture
+            } else {
+                None
+            },
+            draft: cached.picture.unwrap_or([0; 7]),
+            cached_picture: cached.picture,
+            on: cached.on,
             busy: false,
             msg: String::new(),
             page: if dashboard { 3 } else { 0 },
             tx,
             seq: 0,
             syncing: false,
+            reading: false,
             closing: false,
             thumb: 0.,
             icon: std::sync::Arc::new(Image::from_bytes(
@@ -337,6 +398,7 @@ impl Panel {
             a
         };
         self.busy = true;
+        self.reading = matches!(a, Action::Read);
         self.msg = "Contacting display…".into();
         self.drag = None;
         if self.tx.send(Job::Command(a)).is_err() {
@@ -359,7 +421,7 @@ impl Panel {
         .into();
     }
     fn set_value(&mut self, i: usize, v: u16) {
-        if self.busy || self.draft[i] == v {
+        if (self.busy && !self.reading) || self.draft[i] == v {
             return;
         }
         self.draft[i] = v;
