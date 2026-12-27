@@ -220,25 +220,35 @@ fn start_edge() {
     // active and make the launcher refuse to start the app again.
     let mut detached = false;
     if Command::new("systemd-run").arg("--version").output().is_ok() {
-        let mut cmd = Command::new("systemd-run");
-        cmd.args([
-            "--user",
-            "--collect",
-            "--quiet",
-            "--unit=xeneonlinux-edge.service",
-        ]);
-        for key in EDGE_ENV {
-            if let Ok(v) = std::env::var(key)
-                && !v.is_empty()
-            {
-                cmd.arg(format!("--setenv={key}={v}"));
+        // The previous unit can still be stopping; give it a moment to go away
+        // instead of falling back to a child in this process's unit.
+        for attempt in 0..4 {
+            let mut cmd = Command::new("systemd-run");
+            cmd.args([
+                "--user",
+                "--collect",
+                "--quiet",
+                "--unit=xeneonlinux-edge.service",
+            ]);
+            for key in EDGE_ENV {
+                if let Ok(v) = std::env::var(key)
+                    && !v.is_empty()
+                {
+                    cmd.arg(format!("--setenv={key}={v}"));
+                }
+            }
+            cmd.arg(&exe).arg("edge");
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            if cmd.status().map(|s| s.success()).unwrap_or(false) {
+                detached = true;
+                break;
+            }
+            if attempt < 3 {
+                thread::sleep(Duration::from_millis(250));
             }
         }
-        cmd.arg(&exe).arg("edge");
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        detached = cmd.status().map(|s| s.success()).unwrap_or(false);
     }
     if !detached {
         let _ = Command::new(exe)
@@ -928,14 +938,23 @@ struct EdgeApp {
     last_second: u32,
 }
 impl EdgeApp {
-    fn new(cx: &mut Context<Self>, state: State, layout: Arc<Mutex<Layout>>) -> Self {
+    fn new(
+        cx: &mut Context<Self>,
+        state: State,
+        layout: Arc<Mutex<Layout>>,
+        handle: AnyWindowHandle,
+    ) -> Self {
         let mut cfg_mtime: Option<std::time::SystemTime> = None;
         let mut cfg_checked = Instant::now() - Duration::from_secs(5);
+        let (s2, l2) = (state.clone(), layout.clone());
         cx.spawn(async move |this, cx| {
+            let mut ticks: u64 = 0;
+            let mut attempts: u32 = 0;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
+                ticks += 1;
                 let alive = this.update(cx, |v, cx| {
                     let mut refresh = false;
                     // Reload the layout only when settings.json actually changed.
@@ -990,6 +1009,42 @@ impl EdgeApp {
                 });
                 if !matches!(alive, Ok(true)) {
                     break;
+                }
+                // The Edge output can vanish and return while the monitor is
+                // re-plugged, and the compositor then places this layer surface on
+                // whichever display is active. Verify we are still on the Edge and
+                // rebuild the window on it when we are not.
+                if ticks.is_multiple_of(10) && attempts < 3 {
+                    let want = cx.update(|cx| edge_display(cx).map(|d| (d.id(), d.bounds().size)));
+                    let actual = handle
+                        .update(cx, |_, window, cx| {
+                            window.display(cx).map(|d| (d.id(), d.bounds().size))
+                        })
+                        .ok()
+                        .flatten();
+                    if let (Some((want_id, want_size)), Some((actual_id, actual_size))) =
+                        (want, actual)
+                        && (want_id != actual_id || want_size != actual_size)
+                    {
+                        attempts += 1;
+                        cx.update(|cx| open_edge(cx, s2.clone(), l2.clone()));
+                        // Wait for the replacement before closing this window, so
+                        // the app never has zero windows and quits.
+                        let mut up = false;
+                        for _ in 0..60 {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(50))
+                                .await;
+                            if cx.update(|cx| cx.windows().len()) >= 2 {
+                                up = true;
+                                break;
+                            }
+                        }
+                        if up {
+                            let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            break;
+                        }
+                    }
                 }
             }
         })
@@ -1076,7 +1131,8 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
     };
     let task = cx.open_window(opts, move |w, cx| {
         w.set_window_title("Xeneon Edge Display");
-        cx.new(move |cx| EdgeApp::new(cx, s1, l1))
+        let handle = w.window_handle();
+        cx.new(move |cx| EdgeApp::new(cx, s1, l1, handle))
     });
     cx.spawn(async move |cx| {
         if let Err(e) = task.await {
@@ -1091,7 +1147,8 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
             cx.update(|cx| {
                 cx.open_window(opts, move |w, cx| {
                     w.set_window_title("Xeneon Edge Display");
-                    cx.new(move |cx| EdgeApp::new(cx, state, layout))
+                    let handle = w.window_handle();
+                    cx.new(move |cx| EdgeApp::new(cx, state, layout, handle))
                 })
                 .detach_and_log_err(cx);
             });
@@ -1121,13 +1178,36 @@ fn edge_main() {
     let layout = Arc::new(Mutex::new(cfg.layout));
     gpui_platform::application().run(move |cx| {
         cx.on_window_closed(|cx, _| {
-            let _ = fs::remove_file(live::cache_dir().join("edge.pid"));
             if cx.windows().is_empty() {
+                let _ = fs::remove_file(live::cache_dir().join("edge.pid"));
                 cx.quit();
             }
         })
         .detach();
-        open_edge(cx, state.clone(), layout.clone());
+        if edge_display(cx).is_some() {
+            open_edge(cx, state.clone(), layout.clone());
+        } else {
+            // The Edge output is not available yet (it can briefly disappear when
+            // the monitor is re-plugged). Wait for it rather than opening the
+            // overlay on whichever display is active.
+            let (state, layout) = (state.clone(), layout.clone());
+            cx.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(250))
+                        .await;
+                    if cx.update(|cx| edge_display(cx).is_some()) {
+                        cx.update(|cx| open_edge(cx, state.clone(), layout.clone()));
+                        break;
+                    }
+                    if !cx.update(|_| Config::load().layout.show) {
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
     });
 }
 
