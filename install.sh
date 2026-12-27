@@ -42,13 +42,26 @@ DESKTOP
 # Upgrade the old launcher only when it belongs to this installation.
 legacy="$data/applications/edge-control.desktop"
 if [[ -f "$legacy" ]] && grep -Fxq 'Name=Edge Control' "$legacy" && grep -Fxq "Exec=\"$HOME/.local/bin/edge-control\"" "$legacy"; then
-    ln -sfnT xeneonlinux "$HOME/.local/bin/edge-control"
     rm "$legacy"
+fi
+# Remove the old command alias; xeneonlinux is the only entry point.
+legacy_bin="$HOME/.local/bin/edge-control"
+if [[ -L "$legacy_bin" && "$(readlink "$legacy_bin")" == xeneonlinux ]]; then
+    rm -f "$legacy_bin"
 fi
 # Drop icon files from the old application name so nothing can resolve a stale copy.
 for old in "$theme"/*/apps/edge-control.{png,svg}; do
     [[ -f "$old" ]] && rm -f "$old"
 done
+# Remove the early standalone power shortcut; the full app now provides power control.
+early="$data/applications/xeneon-power.desktop"
+if [[ -f "$early" ]] && grep -Fxq 'Name=XENEON EDGE Power' "$early" && grep -Fxq "Exec=$HOME/.local/bin/xeneon --notify toggle" "$early"; then
+    rm "$early"
+fi
+early_cli="$HOME/.local/bin/xeneon"
+if [[ -f "$early_cli" ]] && grep -Fq 'Usage: xeneon [on|off|toggle|status]' "$early_cli"; then
+    rm "$early_cli"
+fi
 config="${XDG_CONFIG_HOME:-$HOME/.config}"
 if [[ -f "$config/edge-control/settings.json" && ! -e "$config/xeneonlinux/settings.json" ]]; then
     install -Dm600 "$config/edge-control/settings.json" "$config/xeneonlinux/settings.json"
