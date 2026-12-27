@@ -427,8 +427,12 @@ fn stop_edge() {
     }
 }
 
-/// Set by SIGUSR1 when a second launch asks the open window to come forward.
+/// Set by SIGUSR1, a tray click or the "Open Xeneon Edge" tray item: the app
+/// brings the control window back, reopening it if it was hidden to the tray.
 static SHOW_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set when the control window should be hidden to the tray (its close button,
+/// or a deferred close that waited for a display update to finish).
+static HIDE_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn on_show_signal(_: libc::c_int) {
     SHOW_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -525,7 +529,6 @@ struct Panel {
     actions: Receiver<Action>,
     drag: Option<usize>,
     tracks: [Rc<Cell<Bounds<Pixels>>>; 6],
-    show: bool,
     auto_off: bool,
     last_slot: Option<usize>,
     tray: Option<ksni::blocking::Handle<Tray>>,
@@ -588,7 +591,9 @@ impl Panel {
                                     if n == s.seq {
                                         s.syncing = false;
                                         if s.closing && status.is_ok() && !s.busy {
-                                            cx.quit();
+                                            s.closing = false;
+                                            HIDE_REQUEST
+                                                .store(true, std::sync::atomic::Ordering::Relaxed);
                                             return;
                                         }
                                         s.closing = false;
@@ -660,18 +665,21 @@ impl Panel {
                             }
                             need = true;
                         }
-                        if SHOW_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                            s.show = true;
-                            need = true;
-                        }
                         if let Ok(a) = s.actions.try_recv() {
-                            if matches!(a, Action::Quit) {
-                                s.quit(cx);
-                                return;
-                            }
-                            if !s.busy {
-                                s.do_action(a);
-                                need = true;
+                            match a {
+                                Action::Quit => {
+                                    s.quit(cx);
+                                    return;
+                                }
+                                // Showing the window must not wait on a display job.
+                                Action::Show => {
+                                    SHOW_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                _ if !s.busy => {
+                                    s.do_action(a);
+                                    need = true;
+                                }
+                                _ => {}
                             }
                         }
                         while let Ok((target, path)) = s.pick_rx.try_recv() {
@@ -836,7 +844,6 @@ impl Panel {
             actions,
             drag: None,
             tracks: Default::default(),
-            show: false,
             auto_off: false,
             last_slot: None,
             tray,
@@ -849,7 +856,7 @@ impl Panel {
     }
     fn do_action(&mut self, a: Action) {
         if matches!(a, Action::Show) {
-            self.show = true;
+            SHOW_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         if self.busy {
@@ -1604,47 +1611,84 @@ fn main() {
         let _ = fs::create_dir_all(dir);
     }
     let _ = fs::write(&pidfile, std::process::id().to_string());
-    gpui_platform::application().run(move |cx| {
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit()
-            }
-        })
-        .detach();
-        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                app_id: Some("xeneonlinux".into()),
-                window_min_size: Some(size(px(980.), px(640.))),
-                // Rendering is event-driven, so there is no idle cost to letting
-                // scrolls and hovers paint at the full refresh rate even before the
-                // window manager marks the window active.
-                inactive_frame_interval: None,
-                ..Default::default()
-            },
-            |w, cx| {
-                w.set_window_title("Xeneon Edge");
-                let panel = cx.new(Panel::start);
-                let weak = panel.downgrade();
-                w.on_window_should_close(cx, move |_, cx| {
-                    weak.update(cx, |s, cx| {
-                        if s.syncing && !s.busy && !s.closing {
-                            s.closing = true;
-                            s.msg = "Finishing display update…".into();
-                            cx.notify();
-                            false
-                        } else {
-                            true
+    // Closing the control window hides it to the tray; the process and the Edge
+    // overlay keep running until Quit is chosen from the tray menu.
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            let panel = cx.new(Panel::start);
+            open_control_window(cx, panel.clone());
+            // Keeps the panel (and with it the tray icon and the overlay
+            // supervisor) alive while the window is hidden, and reopens the
+            // window whenever one is requested.
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                    let hide = HIDE_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    let show = SHOW_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed);
+                    if !hide && !show {
+                        continue;
+                    }
+                    cx.update(|cx| {
+                        let windows = cx.windows();
+                        if hide {
+                            for handle in windows.iter() {
+                                let _ = handle.update(cx, |_, window, _| window.remove_window());
+                            }
                         }
-                    })
-                    .unwrap_or(true)
-                });
-                panel
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+                        if show {
+                            if let Some(handle) = windows.first() {
+                                let _ = handle.update(cx, |_, window, _| window.activate_window());
+                                cx.activate(true);
+                            } else {
+                                open_control_window(cx, panel.clone());
+                            }
+                        }
+                    });
+                }
+            })
+            .detach();
+        });
     let _ = fs::remove_file(&pidfile);
+}
+
+/// Open the control window for the long-lived panel entity. Closing the window
+/// does not quit the app: with `QuitMode::Explicit` it is hidden to the tray,
+/// and the same panel is shown again when the tray or a second launch asks.
+fn open_control_window(cx: &mut App, panel: Entity<Panel>) {
+    let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            app_id: Some("xeneonlinux".into()),
+            window_min_size: Some(size(px(980.), px(640.))),
+            // Rendering is event-driven, so there is no idle cost to letting
+            // scrolls and hovers paint at the full refresh rate even before the
+            // window manager marks the window active.
+            inactive_frame_interval: None,
+            ..Default::default()
+        },
+        move |w, cx| {
+            w.set_window_title("Xeneon Edge");
+            let weak = panel.downgrade();
+            w.on_window_should_close(cx, move |_, cx| {
+                weak.update(cx, |s, cx| {
+                    if s.syncing && !s.busy && !s.closing {
+                        s.closing = true;
+                        s.msg = "Finishing display update…".into();
+                        cx.notify();
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .unwrap_or(true)
+            });
+            panel
+        },
+    )
+    .detach_and_log_err(cx);
+    cx.activate(true);
 }

@@ -1287,10 +1287,6 @@ impl Panel {
 
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.show {
-            w.activate_window();
-            self.show = false;
-        }
         let content = match self.tab {
             0 => self.widgets(w, cx),
             1 => self.screen_setup(cx),
