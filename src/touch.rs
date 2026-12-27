@@ -86,7 +86,21 @@ struct Device {
     name: String,
     vendor: u16,
     product: u16,
+    phys: String,
     score: u32,
+}
+
+/// The physical device portion of an evdev `phys` string, without the HID
+/// interface suffix (`/input0`, `/input2`, ...).
+fn device_base(phys: &str) -> &str {
+    match phys.rsplit_once("/input") {
+        Some((base, suffix))
+            if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => phys,
+    }
 }
 
 impl Device {
@@ -134,6 +148,10 @@ fn discover() -> Option<Device> {
         let lower = name.to_lowercase();
         let vendor = read_hex(&sys.join("id/vendor")).unwrap_or(0) as u16;
         let product = read_hex(&sys.join("id/product")).unwrap_or(0) as u16;
+        let phys = fs::read_to_string(sys.join("phys"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let mut score = 0;
         if has_abs(u32::from(ABS_MT_SLOT)) && has_abs(u32::from(ABS_MT_TRACKING_ID)) {
             score += 2; // protocol B multi-touch
@@ -155,6 +173,7 @@ fn discover() -> Option<Device> {
             name,
             vendor,
             product,
+            phys,
             score,
         };
         if best
@@ -342,6 +361,63 @@ fn decode(bytes: &[u8]) -> (u16, u16, i32) {
 /// screen is showing, so the compositor does not also act on the same touches.
 const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
 
+/// Other evdev nodes of the same physical device. Touch panels expose a second
+/// pointer-style node (`... TouchScreen Mouse`) that the compositor would treat
+/// as a mouse and show a cursor for; it must be grabbed along with the touch
+/// node so touches never move or display the desktop pointer.
+fn siblings(device: &Device) -> Vec<PathBuf> {
+    let base = device_base(&device.phys);
+    if base.is_empty() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir("/sys/class/input") else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let name = name.to_str()?;
+            if !name.starts_with("event") {
+                return None;
+            }
+            let path = PathBuf::from("/dev/input").join(name);
+            if path == device.path {
+                return None;
+            }
+            let phys = fs::read_to_string(entry.path().join("device/phys")).ok()?;
+            (device_base(phys.trim()) == base).then_some(path)
+        })
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn grab(path: &Path) -> io::Result<fs::File> {
+    let file = fs::File::open(path)?;
+    let fd = file.as_raw_fd();
+    // SAFETY: plain ioctl on our open evdev fd; the grab is released when the
+    // file is closed.
+    if unsafe { libc::ioctl(fd, EVIOCGRAB, 1) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+fn grab_companions(device: &Device) -> Vec<fs::File> {
+    let mut held = Vec::new();
+    for path in siblings(device) {
+        match grab(&path) {
+            Ok(file) => held.push(file),
+            Err(error) => eprintln!(
+                "XeneonLinux touch: could not grab {} ({error})",
+                path.display()
+            ),
+        }
+    }
+    held
+}
+
 fn read_device(device: &Device, tx: &async_channel::Sender<Event>) -> io::Result<()> {
     let mut file = fs::File::open(&device.path)?;
     let fd = file.as_raw_fd();
@@ -406,6 +482,7 @@ fn reader(tx: async_channel::Sender<Event>) {
             eprintln!("XeneonLinux touch: {}", device.describe());
             reported = Some(device.path.clone());
         }
+        let companions = grab_companions(&device);
         if let Err(error) = read_device(&device, &tx) {
             eprintln!(
                 "XeneonLinux touch: {} stopped: {error}",
@@ -414,6 +491,7 @@ fn reader(tx: async_channel::Sender<Event>) {
             reported = None;
             thread::sleep(Duration::from_millis(500));
         }
+        drop(companions);
     }
 }
 
@@ -694,6 +772,21 @@ mod tests {
             (EV_ABS, ABS_MT_TRACKING_ID, -1),
             (EV_SYN, SYN_REPORT, 0),
         ]
+    }
+
+    #[test]
+    fn physical_device_base() {
+        assert_eq!(
+            device_base("usb-0000:0e:00.0-2.4/input0"),
+            "usb-0000:0e:00.0-2.4"
+        );
+        assert_eq!(
+            device_base("usb-0000:0e:00.0-2.4/input2"),
+            "usb-0000:0e:00.0-2.4"
+        );
+        assert_eq!(device_base("usb-0000:0e:00.0-2.4"), "usb-0000:0e:00.0-2.4");
+        assert_eq!(device_base(""), "");
+        assert_eq!(device_base("input0"), "input0");
     }
 
     #[test]
