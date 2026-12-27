@@ -5,7 +5,9 @@ use std::{
     hash::{Hash, Hasher},
     path::PathBuf,
     process::Command,
+    sync::{Mutex, OnceLock, mpsc::Sender},
 };
+use zbus::zvariant::Value;
 pub fn output(bin: &str, args: &[&str]) -> String {
     Command::new("timeout")
         .arg("3")
@@ -17,6 +19,22 @@ pub fn output(bin: &str, args: &[&str]) -> String {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().into())
         .unwrap_or_default()
 }
+/// Sampler wake-up: media and volume actions ask the sampler threads to
+/// re-read state right away instead of waiting for their next poll.
+static WAKE: OnceLock<Vec<Sender<()>>> = OnceLock::new();
+
+pub fn set_wake(senders: Vec<Sender<()>>) {
+    let _ = WAKE.set(senders);
+}
+
+fn wake() {
+    if let Some(senders) = WAKE.get() {
+        for sender in senders {
+            let _ = sender.send(());
+        }
+    }
+}
+
 /// Run a command in the background without waiting for it.
 pub fn spawn(bin: &str, args: &[&str]) {
     let mut c = Command::new(bin);
@@ -36,7 +54,7 @@ pub struct AppVolume {
     pub volume: u32,
     pub muted: bool,
 }
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 pub struct Live {
     /// Values for each entry of `widgets::SENSORS`.
     pub sensors: [Option<f32>; SENSORS.len()],
@@ -79,7 +97,9 @@ pub fn cache_dir() -> PathBuf {
         })
         .join("xeneonlinux")
 }
-/// Resolve MPRIS art to a local file, downloading remote covers once into the cache.
+/// Resolve MPRIS art to a local file. Remote covers are downloaded once in the
+/// background; until they arrive the previous image is kept, so sampling never
+/// blocks on the network.
 fn art(url: &str) -> Option<PathBuf> {
     if let Some(p) = url.strip_prefix("file://") {
         return Some(PathBuf::from(p.replace("%20", " ")));
@@ -91,34 +111,138 @@ fn art(url: &str) -> Option<PathBuf> {
     url.hash(&mut h);
     let dir = cache_dir().join("art");
     let path = dir.join(format!("{:016x}", h.finish()));
-    if !path.exists() {
-        fs::create_dir_all(&dir).ok()?;
-        let tmp = path.with_extension("part");
-        output("curl", &["-sfL", "-m", "3", "-o", tmp.to_str()?, url]);
-        fs::rename(&tmp, &path).ok()?;
+    if path.exists() {
+        return Some(path);
     }
-    Some(path)
+    static PENDING: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let fresh = PENDING
+        .get_or_init(Default::default)
+        .lock()
+        .map(|mut set| set.insert(url.to_string()))
+        .unwrap_or(false);
+    if fresh {
+        let url = url.to_string();
+        std::thread::spawn(move || {
+            let _ = fs::create_dir_all(&dir);
+            let tmp = path.with_extension("part");
+            output(
+                "curl",
+                &["-sfL", "-m", "8", "-o", tmp.to_str().unwrap_or(""), &url],
+            );
+            let _ = fs::rename(&tmp, &path);
+            if let Some(set) = PENDING.get() {
+                set.lock().unwrap().remove(&url);
+            }
+        });
+    }
+    None
 }
-fn mpris(player: &str, prop: &str) -> serde_json::Value {
-    serde_json::from_str(&output(
-        "busctl",
-        &[
-            "--user",
-            "--json=short",
-            "get-property",
-            player,
+
+/// A persistent session-bus connection for MPRIS polling, so reading player
+/// state costs a socket round trip instead of spawning busctl each time.
+struct Mpris {
+    conn: zbus::blocking::Connection,
+}
+
+impl Mpris {
+    fn connect() -> Option<Self> {
+        let conn = zbus::blocking::connection::Builder::session()
+            .ok()?
+            .method_timeout(std::time::Duration::from_millis(400))
+            .build()
+            .ok()?;
+        Some(Self { conn })
+    }
+    fn players(&self) -> Vec<String> {
+        let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&self.conn) else {
+            return Vec::new();
+        };
+        dbus.list_names()
+            .map(|names| {
+                names
+                    .iter()
+                    .map(|n| n.to_string())
+                    .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+    fn proxy(&self, player: &str) -> Option<zbus::blocking::Proxy<'static>> {
+        zbus::blocking::Proxy::new(
+            &self.conn,
+            player.to_string(),
             "/org/mpris/MediaPlayer2",
             "org.mpris.MediaPlayer2.Player",
-            prop,
-        ],
-    ))
-    .unwrap_or_default()
+        )
+        .ok()
+    }
+}
+
+/// Dictionary values in `a{sv}` arrive wrapped in a variant; strip that.
+fn unwrap<'a>(value: &'a Value<'a>) -> &'a Value<'a> {
+    match value {
+        Value::Value(inner) => unwrap(inner),
+        other => other,
+    }
+}
+
+fn str_value(value: &Value<'_>) -> Option<String> {
+    match unwrap(value) {
+        Value::Str(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn first_string(value: &Value<'_>) -> Option<String> {
+    match unwrap(value) {
+        Value::Array(items) => items.iter().find_map(str_value),
+        other => str_value(other),
+    }
+}
+
+fn int_value(value: &Value<'_>) -> Option<i64> {
+    match unwrap(value) {
+        Value::I64(v) => Some(*v),
+        Value::U64(v) => i64::try_from(*v).ok(),
+        Value::I32(v) => Some(i64::from(*v)),
+        Value::U32(v) => Some(i64::from(*v)),
+        _ => None,
+    }
+}
+
+/// Fields read from an MPRIS `Metadata` dictionary.
+#[derive(Default)]
+struct Metadata {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    art: Option<String>,
+    length: Option<i64>,
+}
+
+fn parse_metadata(value: &Value<'_>) -> Metadata {
+    let mut meta = Metadata::default();
+    let Value::Dict(dict) = value else {
+        return meta;
+    };
+    for (key, value) in dict.iter() {
+        let Some(key) = str_value(key) else { continue };
+        match key.as_str() {
+            "xesam:title" => meta.title = str_value(value),
+            "xesam:artist" => meta.artist = first_string(value),
+            "xesam:album" => meta.album = str_value(value),
+            "mpris:artUrl" => meta.art = str_value(value),
+            "mpris:length" => meta.length = int_value(value),
+            _ => {}
+        }
+    }
+    meta
 }
 impl Live {
     pub fn value(&self, s: crate::widgets::Sensor) -> Option<f32> {
         self.sensors[s.index()]
     }
-    pub fn sample(&mut self) {
+    pub fn sample_sensors(&mut self) {
         let mut v = [None; SENSORS.len()];
         let cpu: Vec<u64> = sys("/proc/stat")
             .lines()
@@ -182,24 +306,46 @@ impl Live {
             }
             h.push(x.unwrap_or(0.));
         }
-        self.sample_media();
-        self.sample_audio();
     }
-    fn sample_media(&mut self) {
-        let players = output("busctl", &["--user", "--no-legend", "list"]);
-        let list: Vec<&str> = players
-            .lines()
-            .filter_map(|s| s.split_whitespace().next())
-            .filter(|s| s.starts_with("org.mpris.MediaPlayer2."))
-            .collect();
-        let status = |p: &str| mpris(p, "PlaybackStatus")["data"].as_str() == Some("Playing");
-        let playing = list.iter().find(|p| status(p));
-        self.playing = playing.is_some();
-        self.player = playing
-            .or(list.first())
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if self.player.is_empty() {
+    pub fn sample_media(&mut self) {
+        static MPRIS: OnceLock<Mutex<Option<Mpris>>> = OnceLock::new();
+        let mpris = MPRIS.get_or_init(|| Mutex::new(None));
+        let mut guard = mpris.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Mpris::connect();
+        }
+        let Some(bus) = guard.as_ref() else {
+            return;
+        };
+        let players = bus.players();
+        // Prefer a playing player, then a paused one, then any other: a browser
+        // with an idle media session should not hide a paused music player.
+        let mut chosen: Option<(String, bool)> = None;
+        let mut best_rank = 0;
+        for player in &players {
+            let Some(proxy) = bus.proxy(player) else {
+                continue;
+            };
+            let status = proxy
+                .get_property::<String>("PlaybackStatus")
+                .unwrap_or_default();
+            let playing = status == "Playing";
+            let rank = match status.as_str() {
+                "Playing" => 3,
+                "Paused" => 2,
+                _ => 1,
+            };
+            if rank > best_rank {
+                best_rank = rank;
+                chosen = Some((player.clone(), playing));
+            }
+            if playing {
+                break;
+            }
+        }
+        let Some((player, playing)) = chosen else {
+            self.playing = false;
+            self.player.clear();
             self.title = "No active media".into();
             self.artist.clear();
             self.album.clear();
@@ -207,23 +353,27 @@ impl Live {
             self.position = 0.;
             self.length = 0.;
             return;
-        }
-        let m = mpris(&self.player, "Metadata");
-        let d = &m["data"];
-        self.title = d["xesam:title"]["data"]
-            .as_str()
-            .unwrap_or("Unknown title")
-            .into();
-        self.artist = d["xesam:artist"]["data"][0].as_str().unwrap_or("").into();
-        self.album = d["xesam:album"]["data"].as_str().unwrap_or("").into();
-        self.art = d["mpris:artUrl"]["data"].as_str().and_then(art);
-        self.length = d["mpris:length"]["data"].as_f64().unwrap_or(0.) as f32 / 1e6;
-        self.position = mpris(&self.player, "Position")["data"]
-            .as_f64()
-            .unwrap_or(0.) as f32
-            / 1e6;
+        };
+        self.playing = playing;
+        self.player = player;
+        let Some(proxy) = bus.proxy(&self.player) else {
+            return;
+        };
+        let meta = match proxy.get_property::<zbus::zvariant::OwnedValue>("Metadata") {
+            Ok(value) => parse_metadata(&value),
+            Err(_) => Metadata::default(),
+        };
+        self.title = meta.title.unwrap_or_else(|| "Unknown title".into());
+        self.artist = meta.artist.unwrap_or_default();
+        self.album = meta.album.unwrap_or_default();
+        self.art = meta.art.as_deref().and_then(art);
+        self.length = meta.length.unwrap_or(0) as f32 / 1e6;
+        self.position = proxy
+            .get_property::<i64>("Position")
+            .map(|us| us as f32 / 1e6)
+            .unwrap_or(0.);
     }
-    fn sample_audio(&mut self) {
+    pub fn sample_audio(&mut self) {
         let master = output("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]);
         self.muted = master.contains("MUTED");
         self.volume = master
@@ -276,6 +426,7 @@ pub fn media(player: String, method: &'static str) {
                 method,
             ],
         );
+        wake();
     }
 }
 pub fn set_volume(app: Option<u32>, percent: u32) {
@@ -284,10 +435,12 @@ pub fn set_volume(app: Option<u32>, percent: u32) {
         Some(i) => spawn("pactl", &["set-sink-input-volume", &i.to_string(), &p]),
         None => spawn("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &p]),
     }
+    wake();
 }
 pub fn toggle_mute(app: Option<u32>) {
     match app {
         Some(i) => spawn("pactl", &["set-sink-input-mute", &i.to_string(), "toggle"]),
         None => spawn("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]),
     }
+    wake();
 }

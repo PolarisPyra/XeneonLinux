@@ -149,34 +149,185 @@ fn run(a: Action) -> Response {
     device::state()
 }
 
-/// Data shared between the sampler thread and the UI.
+/// How long a tapped control keeps its optimistic value before the sampler's
+/// reading wins again. Long enough for the player or mixer to apply it.
+const MEDIA_HOLD: Duration = Duration::from_millis(600);
+const AUDIO_HOLD: Duration = Duration::from_millis(500);
+
+/// Data shared between the sampler threads and the UI.
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     live: Arc<Live>,
     locked: bool,
     /// Bumped whenever `live` or `locked` changes, so the UI only redraws when
     /// there is something new to show.
     version: u64,
+    /// Optimistic play state while a PlayPause command is on its way.
+    pub(crate) media_hold: Option<(Instant, bool)>,
+    /// Optimistic volume state while a volume command is on its way.
+    audio_hold: Option<(Instant, u32, bool, Vec<live::AppVolume>)>,
 }
-type State = Arc<Mutex<Shared>>;
+pub(crate) type State = Arc<Mutex<Shared>>;
 
+/// Read the current snapshot, apply a change, and publish it if it differs.
+/// The sampling itself runs outside the lock so the UI never waits on it.
+fn publish(state: &State, change: impl FnOnce(&mut Live)) {
+    let snapshot = match state.lock() {
+        Ok(s) => s.live.clone(),
+        Err(_) => return,
+    };
+    let mut live = (*snapshot).clone();
+    change(&mut live);
+    if let Ok(mut s) = state.lock()
+        && live != *s.live
+    {
+        s.live = Arc::new(live);
+        s.version = s.version.wrapping_add(1);
+    }
+}
+
+fn sample_media_now(state: &State) {
+    let hold = state
+        .lock()
+        .ok()
+        .and_then(|s| s.media_hold)
+        .filter(|(until, _)| Instant::now() < *until)
+        .map(|(_, expected)| expected);
+    publish(state, |live| {
+        live.sample_media();
+        if let Some(expected) = hold {
+            live.playing = expected;
+        }
+    });
+}
+
+fn sample_audio_now(state: &State) {
+    let hold = state
+        .lock()
+        .ok()
+        .and_then(|s| s.audio_hold.clone())
+        .filter(|(until, ..)| Instant::now() < *until)
+        .map(|(_, volume, muted, apps)| (volume, muted, apps));
+    publish(state, |live| {
+        live.sample_audio();
+        if let Some((volume, muted, apps)) = hold {
+            live.volume = volume;
+            live.muted = muted;
+            live.apps = apps;
+        }
+    });
+}
+
+fn sample_sensors_now(state: &State) {
+    publish(state, |live| live.sample_sensors());
+    let locked = output(
+        "loginctl",
+        &["show-session", "self", "-p", "LockedHint", "--value"],
+    ) == "yes";
+    if let Ok(mut s) = state.lock()
+        && s.locked != locked
+    {
+        s.locked = locked;
+        s.version = s.version.wrapping_add(1);
+    }
+}
+
+/// Start the background samplers: media and volume poll quickly so control
+/// changes appear at once, sensors poll slowly because they are expensive.
 fn sampler(state: State) {
+    let (media_wake, media_rx) = channel();
+    let (audio_wake, audio_rx) = channel();
+    live::set_wake(vec![media_wake, audio_wake]);
+    let media_state = state.clone();
     thread::spawn(move || {
-        let mut live = Live::default();
         loop {
-            live.sample();
-            let locked = output(
-                "loginctl",
-                &["show-session", "self", "-p", "LockedHint", "--value"],
-            ) == "yes";
-            if let Ok(mut s) = state.lock() {
-                s.live = Arc::new(live.clone());
-                s.locked = locked;
-                s.version = s.version.wrapping_add(1);
+            sample_media_now(&media_state);
+            match media_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(()) => thread::sleep(Duration::from_millis(40)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
+        }
+    });
+    let audio_state = state.clone();
+    thread::spawn(move || {
+        loop {
+            sample_audio_now(&audio_state);
+            match audio_rx.recv_timeout(Duration::from_millis(400)) {
+                Ok(()) => thread::sleep(Duration::from_millis(40)),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+    });
+    thread::spawn(move || {
+        loop {
+            sample_sensors_now(&state);
             thread::sleep(Duration::from_millis(1500));
         }
     });
+}
+
+/// Flip the play/pause icon right away while the command reaches the player.
+pub(crate) fn toggle_play_optimistic(state: &State) {
+    if let Ok(mut s) = state.lock() {
+        let mut live = (*s.live).clone();
+        let expected = !live.playing;
+        live.playing = expected;
+        s.live = Arc::new(live);
+        s.version = s.version.wrapping_add(1);
+        s.media_hold = Some((Instant::now() + MEDIA_HOLD, expected));
+    }
+}
+
+/// Update the volume bar right away while the command reaches the mixer.
+pub(crate) fn set_volume_optimistic(state: &State, app: Option<u32>, percent: u32) {
+    if let Ok(mut s) = state.lock() {
+        let mut live = (*s.live).clone();
+        match app {
+            None => {
+                live.volume = percent;
+                live.muted = false;
+            }
+            Some(index) => {
+                if let Some(a) = live.apps.iter_mut().find(|a| a.index == index) {
+                    a.volume = percent;
+                    a.muted = false;
+                }
+            }
+        }
+        s.audio_hold = Some((
+            Instant::now() + AUDIO_HOLD,
+            live.volume,
+            live.muted,
+            live.apps.clone(),
+        ));
+        s.live = Arc::new(live);
+        s.version = s.version.wrapping_add(1);
+    }
+}
+
+/// Flip the mute icon right away while the command reaches the mixer.
+pub(crate) fn toggle_mute_optimistic(state: &State, app: Option<u32>) {
+    if let Ok(mut s) = state.lock() {
+        let mut live = (*s.live).clone();
+        match app {
+            None => live.muted = !live.muted,
+            Some(index) => {
+                if let Some(a) = live.apps.iter_mut().find(|a| a.index == index) {
+                    a.muted = !a.muted;
+                }
+            }
+        }
+        s.audio_hold = Some((
+            Instant::now() + AUDIO_HOLD,
+            live.volume,
+            live.muted,
+            live.apps.clone(),
+        ));
+        s.live = Arc::new(live);
+        s.version = s.version.wrapping_add(1);
+    }
 }
 
 /// PID of the running Edge widget display process, if any.
@@ -337,6 +488,9 @@ struct Panel {
     /// Pending debounce for text edits: saved once typing pauses.
     edit_pending: bool,
     edit_at: Option<Instant>,
+    /// Last seen settings.json mtime, so page swipes on the Edge show up here.
+    cfg_mtime: Option<std::time::SystemTime>,
+    cfg_checked: Instant,
     /// Preview bounds, set by the screen preview canvas each frame.
     preview: Rc<Cell<Bounds<Pixels>>>,
     /// Widget being dragged to a new slot, and the slot under the pointer.
@@ -534,6 +688,24 @@ impl Panel {
                             s.save();
                             need = true;
                         }
+                        // Adopt layout changes made elsewhere, such as a page swipe on
+                        // the Edge, so the editor follows and later saves keep them.
+                        if s.cfg_checked.elapsed() >= Duration::from_millis(300) {
+                            s.cfg_checked = Instant::now();
+                            let mtime = fs::metadata(path()).and_then(|m| m.modified()).ok();
+                            if mtime != s.cfg_mtime {
+                                s.cfg_mtime = mtime;
+                                let disk = Config::load();
+                                if disk.layout != s.layout {
+                                    s.layout = disk.layout;
+                                    s.cfg.layout = s.layout.clone();
+                                    let page = s.layout.active_page.min(s.layout.pages.len() - 1);
+                                    s.wpage = page;
+                                    s.select(None);
+                                    need = true;
+                                }
+                            }
+                        }
                         // Flush a paused text edit once typing settles.
                         if s.edit_pending
                             && s.edit_at
@@ -619,6 +791,8 @@ impl Panel {
             last_second: 0,
             edit_pending: false,
             edit_at: None,
+            cfg_mtime: fs::metadata(path()).and_then(|m| m.modified()).ok(),
+            cfg_checked: Instant::now(),
             preview: Rc::new(Cell::new(Bounds::default())),
             moving: None,
             move_target: None,
@@ -940,51 +1114,90 @@ fn edge_display(cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
     })
 }
 
+/// Switch the shown page on the Edge by one step and persist it.
+fn shift_page(layout: &Arc<Mutex<Layout>>, swipe: touch::Swipe) -> bool {
+    let next = {
+        let Ok(mut l) = layout.lock() else {
+            return false;
+        };
+        let n = l.pages.len();
+        if n < 2 {
+            return false;
+        }
+        let current = l.active_page.min(n - 1);
+        let next = match swipe {
+            touch::Swipe::Next => (current + 1) % n,
+            touch::Swipe::Previous => (current + n - 1) % n,
+        };
+        if next == current {
+            return false;
+        }
+        l.active_page = next;
+        next
+    };
+    // Keep whatever else is on disk (editor changes) and only update the page.
+    let mut cfg = Config::load();
+    if cfg.layout.active_page != next {
+        cfg.layout.active_page = next;
+        let _ = cfg.save();
+    }
+    true
+}
+
 /// Forward touchscreen contacts into GPUI's native touch gesture pipeline for
-/// the Edge widget window. GPUI recognises taps and dispatches them as clicks.
+/// the Edge widget window. GPUI recognises taps and dispatches them as clicks;
+/// horizontal swipes switch the widget page.
 async fn pump_touch(
     rx: async_channel::Receiver<touch::Event>,
     rotation: Arc<AtomicU8>,
+    layout: Arc<Mutex<Layout>>,
+    this: WeakEntity<EdgeApp>,
     cx: &mut AsyncWindowContext,
 ) {
-    let mut filter = touch::TapFilter::default();
+    let mut filter = touch::GestureFilter::default();
     while let Ok(event) = rx.recv().await {
         let rot = touch::Rotation::from_code(rotation.load(Ordering::Relaxed));
+        let mut swipe = None;
         let result = cx.update(|window, cx| {
             let size = window.viewport_size();
-            let Some(mapped) =
-                filter.feed(event, rot, f32::from(size.width), f32::from(size.height))
-            else {
-                return;
-            };
-            let phase = match mapped.phase {
-                touch::Phase::Started => TouchPhase::Started,
-                touch::Phase::Moved => TouchPhase::Moved,
-                touch::Phase::Ended => TouchPhase::Ended,
-                touch::Phase::Cancelled => TouchPhase::Cancelled,
-            };
-            let input = PlatformInput::Touch(TouchEvent {
-                id: TouchId(mapped.id),
-                phase,
-                position: point(px(mapped.x), px(mapped.y)),
-                predicted_position: None,
-                force: None,
-            });
-            window.dispatch_event(input, cx);
+            let input = filter.feed(event, rot, f32::from(size.width), f32::from(size.height));
+            swipe = input.swipe;
+            if let Some(mapped) = input.event {
+                let phase = match mapped.phase {
+                    touch::Phase::Started => TouchPhase::Started,
+                    touch::Phase::Moved => TouchPhase::Moved,
+                    touch::Phase::Ended => TouchPhase::Ended,
+                    touch::Phase::Cancelled => TouchPhase::Cancelled,
+                };
+                let event = PlatformInput::Touch(TouchEvent {
+                    id: TouchId(mapped.id),
+                    phase,
+                    position: point(px(mapped.x), px(mapped.y)),
+                    predicted_position: None,
+                    force: None,
+                });
+                window.dispatch_event(event, cx);
+            }
         });
         if result.is_err() {
             break;
+        }
+        if let Some(swipe) = swipe
+            && shift_page(&layout, swipe)
+        {
+            this.update(cx, |_, cx| cx.notify()).ok();
+            cx.update(|window, _| window.refresh()).ok();
         }
     }
 }
 
 /// Start the touch pump for an Edge window.
-fn attach_touch(window: &Window, cx: &mut App, app: &Entity<EdgeApp>) {
+fn attach_touch(window: &Window, cx: &mut App, app: &Entity<EdgeApp>, layout: Arc<Mutex<Layout>>) {
     let rx = touch::events();
     let rotation = touch::rotation_watcher();
     app.update(cx, |_, cx| {
-        cx.spawn_in(window, async move |_, cx| {
-            pump_touch(rx, rotation, cx).await;
+        cx.spawn_in(window, async move |this, cx| {
+            pump_touch(rx, rotation, layout, this, cx).await;
         })
         .detach();
     });
@@ -1156,6 +1369,7 @@ impl Render for EdgeApp {
             scale,
             interactive: true,
             now: Local::now(),
+            state: Some(self.state.clone()),
         };
         div().size_full().child(render::screen(&layout, page, &c))
     }
@@ -1168,7 +1382,7 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
         .map(|d| d.bounds())
         .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(2560.), px(720.))));
     let id = display.as_ref().map(|d| d.id());
-    let (s1, l1) = (state.clone(), layout.clone());
+    let (s1, l1, l2) = (state.clone(), layout.clone(), layout.clone());
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(b)),
         display_id: id,
@@ -1191,9 +1405,10 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
         w.set_window_title("Xeneon Edge Display");
         let handle = w.window_handle();
         let app = cx.new(move |cx| EdgeApp::new(cx, s1, l1, handle));
-        attach_touch(w, cx, &app);
+        attach_touch(w, cx, &app, l2);
         app
     });
+    let l3 = layout.clone();
     cx.spawn(async move |cx| {
         if let Err(e) = task.await {
             eprintln!("Layer shell unavailable ({e}); using a fullscreen window");
@@ -1208,8 +1423,9 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
                 cx.open_window(opts, move |w, cx| {
                     w.set_window_title("Xeneon Edge Display");
                     let handle = w.window_handle();
-                    let app = cx.new(move |cx| EdgeApp::new(cx, state, layout, handle));
-                    attach_touch(w, cx, &app);
+                    let app = cx.new(move |cx| EdgeApp::new(cx, state, layout.clone(), handle));
+                    let l = l3.clone();
+                    attach_touch(w, cx, &app, l);
                     app
                 })
                 .detach_and_log_err(cx);

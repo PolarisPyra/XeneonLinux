@@ -779,6 +779,7 @@ impl Panel {
             scale,
             interactive: false,
             now: self.now,
+            state: Some(self.state.clone()),
         };
         // Page tabs
         let mut pages = row().gap_2();

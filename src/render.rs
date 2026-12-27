@@ -22,6 +22,8 @@ pub struct Ctx<'a> {
     /// Whether controls inside widgets respond to clicks (false in the editor preview).
     pub interactive: bool,
     pub now: DateTime<Local>,
+    /// Shared state for optimistic updates, when the live Edge screen renders.
+    pub state: Option<crate::State>,
 }
 impl Ctx<'_> {
     fn px(&self, v: f32) -> Pixels {
@@ -103,7 +105,12 @@ fn button(c: &Ctx, id: String, icon: Icon, size: f32, f: impl Fn() + 'static) ->
     if c.interactive {
         el.cursor_pointer()
             .hover(|d| d.bg(rgba(0xffffff33)))
-            .on_click(move |_, _, _| f())
+            .on_click(move |_, window, _| {
+                f();
+                // Redraw now rather than waiting for the next poll tick, so a tap
+                // is reflected in the same frame.
+                window.refresh();
+            })
             .into_any_element()
     } else {
         el.into_any_element()
@@ -753,7 +760,15 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                     format!("play-{}", w.id),
                     if l.playing { Icon::Pause } else { Icon::Play },
                     ctl,
-                    move || crate::live::media(p2.clone(), "PlayPause"),
+                    {
+                        let state = c.state.clone();
+                        move || {
+                            if let Some(state) = &state {
+                                crate::toggle_play_optimistic(state);
+                            }
+                            crate::live::media(p2.clone(), "PlayPause");
+                        }
+                    },
                 ))
                 .child(button(
                     c,
@@ -808,8 +823,16 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .rounded(c.px(4.))
                 .bg(if lit { c.accent() } else { c.faint() });
             bar = bar.child(if c.interactive {
+                let state = c.state.clone();
                 el.cursor_pointer()
-                    .on_click(move |_, _, _| crate::live::set_volume(app, (seg + 1) * 10))
+                    .on_click(move |_, window, _| {
+                        let percent = (seg + 1) * 10;
+                        if let Some(state) = &state {
+                            crate::set_volume_optimistic(state, app, percent);
+                        }
+                        crate::live::set_volume(app, percent);
+                        window.refresh();
+                    })
                     .into_any_element()
             } else {
                 el.into_any_element()
@@ -860,7 +883,15 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                         Icon::Volume
                     },
                     44.,
-                    move || crate::live::toggle_mute(app),
+                    {
+                        let state = c.state.clone();
+                        move || {
+                            if let Some(state) = &state {
+                                crate::toggle_mute_optimistic(state, app);
+                            }
+                            crate::live::toggle_mute(app);
+                        }
+                    },
                 )),
         );
     }

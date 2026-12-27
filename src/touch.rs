@@ -170,11 +170,24 @@ fn discover() -> Option<Device> {
 #[derive(Clone, Copy, Default)]
 struct Slot {
     tracking: Option<i32>,
+    /// Last absolute coordinates for this slot. Retained across touches
+    /// because the kernel suppresses ABS values that did not change since the
+    /// previous report, so a new touch may start without any position event.
     x: Option<i32>,
     y: Option<i32>,
     emitted: Option<(i32, i32)>,
     starting: bool,
     ending: bool,
+}
+
+impl Slot {
+    /// Release the contact but keep the slot's absolute coordinates.
+    fn release(&mut self) {
+        self.tracking = None;
+        self.emitted = None;
+        self.starting = false;
+        self.ending = false;
+    }
 }
 
 /// Decodes Linux evdev protocol-B multi-touch frames into per-contact events.
@@ -267,7 +280,7 @@ impl Decoder {
                         raw.push((id, Phase::Ended, x, y));
                     }
                 }
-                *slot = Slot::default();
+                slot.release();
                 continue;
             }
             if slot.starting {
@@ -301,7 +314,7 @@ impl Decoder {
                     .unwrap_or((self.min_x, self.min_y));
                 raw.push((id, Phase::Cancelled, pos.0, pos.1));
             }
-            *slot = Slot::default();
+            slot.release();
         }
         raw.into_iter()
             .map(|(id, phase, x, y)| self.make(id, phase, x, y))
@@ -412,75 +425,165 @@ pub fn events() -> async_channel::Receiver<Event> {
     rx
 }
 
-/// A deadband that suppresses finger jitter while keeping real drags.
-///
-/// A tap on a capacitive panel usually drifts several pixels between touch
-/// down and up. GPUI treats any movement beyond a few pixels as a pan, which
-/// would turn slightly imprecise taps into missed clicks, so small movement is
-/// held back until it clearly becomes a drag.
-#[derive(Default)]
-pub struct TapFilter {
-    touches: std::collections::HashMap<u64, (f32, f32, bool)>,
+/// Horizontal swipe recognised on the widget screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swipe {
+    /// Finger moved right to left: reveal the next page.
+    Next,
+    /// Finger moved left to right: reveal the previous page.
+    Previous,
+}
+
+/// One decoded gesture ready for the widget screen.
+#[derive(Debug)]
+pub struct Input {
+    /// Touch event to forward to GPUI's gesture recogniser, if any.
+    pub event: Option<Event>,
+    /// Page swipe recognised on release.
+    pub swipe: Option<Swipe>,
 }
 
 /// How far a finger may travel (in surface pixels) and still count as a tap.
 const TAP_DEADBAND: f32 = 28.0;
+/// Horizontal travel (in surface pixels) that counts as a page swipe.
+const SWIPE_DISTANCE: f32 = 200.0;
+/// A swipe must be mostly horizontal: horizontal travel is at least this many
+/// times the vertical travel.
+const SWIPE_AXIS_RATIO: f32 = 1.6;
 
-impl TapFilter {
-    /// Map a normalised native event to surface pixels and filter small jitter.
-    /// Returns the event to forward, or `None` for suppressed movements.
-    pub fn feed(
-        &mut self,
-        event: Event,
-        rotation: Rotation,
-        width: f32,
-        height: f32,
-    ) -> Option<Event> {
+#[derive(Clone, Copy, Default)]
+struct TouchState {
+    start: (f32, f32),
+    last: (f32, f32),
+    /// Whether the finger moved beyond the tap deadband.
+    moving: bool,
+    /// Whether the gesture has become a horizontal page swipe.
+    swiping: Option<Swipe>,
+}
+
+/// Turns raw contacts into GPUI touch events, absorbing jitter so taps stay
+/// taps, and recognising horizontal swipes as page changes.
+#[derive(Default)]
+pub struct GestureFilter {
+    touches: std::collections::HashMap<u64, TouchState>,
+}
+
+impl GestureFilter {
+    fn classify(state: &TouchState) -> Option<Swipe> {
+        let dx = state.last.0 - state.start.0;
+        let dy = state.last.1 - state.start.1;
+        if dx.abs() < SWIPE_DISTANCE || dx.abs() < dy.abs() * SWIPE_AXIS_RATIO {
+            return None;
+        }
+        Some(if dx < 0. {
+            Swipe::Next
+        } else {
+            Swipe::Previous
+        })
+    }
+
+    /// Map a normalised native event to surface pixels and classify it.
+    pub fn feed(&mut self, event: Event, rotation: Rotation, width: f32, height: f32) -> Input {
         let (nx, ny) = rotation.map(event.x, event.y);
         let x = nx * width;
         let y = ny * height;
         match event.phase {
             Phase::Started => {
-                self.touches.insert(event.id, (x, y, false));
-                Some(Event {
-                    id: event.id,
-                    phase: Phase::Started,
-                    x,
-                    y,
-                })
+                self.touches.insert(
+                    event.id,
+                    TouchState {
+                        start: (x, y),
+                        last: (x, y),
+                        ..Default::default()
+                    },
+                );
+                Input {
+                    event: Some(Event {
+                        id: event.id,
+                        phase: Phase::Started,
+                        x,
+                        y,
+                    }),
+                    swipe: None,
+                }
             }
             Phase::Moved => {
-                let entry = self.touches.get_mut(&event.id)?;
-                let (sx, sy, moving) = *entry;
-                if !moving && (x - sx).hypot(y - sy) <= TAP_DEADBAND {
-                    return None;
+                let Some(state) = self.touches.get_mut(&event.id) else {
+                    return Input {
+                        event: None,
+                        swipe: None,
+                    };
+                };
+                state.last = (x, y);
+                if !state.moving && (x - state.start.0).hypot(y - state.start.1) <= TAP_DEADBAND {
+                    return Input {
+                        event: None,
+                        swipe: None,
+                    };
                 }
-                entry.2 = true;
-                Some(Event {
-                    id: event.id,
-                    phase: Phase::Moved,
-                    x,
-                    y,
-                })
+                state.moving = true;
+                if state.swiping.is_none() {
+                    state.swiping = Self::classify(state);
+                }
+                Input {
+                    event: Some(Event {
+                        id: event.id,
+                        phase: Phase::Moved,
+                        x,
+                        y,
+                    }),
+                    swipe: None,
+                }
             }
             Phase::Ended => {
-                let (sx, sy, moving) = self.touches.remove(&event.id)?;
-                let (x, y) = if moving { (x, y) } else { (sx, sy) };
-                Some(Event {
-                    id: event.id,
-                    phase: Phase::Ended,
-                    x,
-                    y,
-                })
+                let Some(mut state) = self.touches.remove(&event.id) else {
+                    return Input {
+                        event: None,
+                        swipe: None,
+                    };
+                };
+                state.last = (x, y);
+                let swipe = state.swiping.or_else(|| Self::classify(&state));
+                if let Some(swipe) = swipe {
+                    // Cancel the touch in GPUI so its pan state unwinds and a
+                    // subsequent tap starts clean.
+                    return Input {
+                        event: Some(Event {
+                            id: event.id,
+                            phase: Phase::Cancelled,
+                            x,
+                            y,
+                        }),
+                        swipe: Some(swipe),
+                    };
+                }
+                let (x, y) = if state.moving { (x, y) } else { state.start };
+                Input {
+                    event: Some(Event {
+                        id: event.id,
+                        phase: Phase::Ended,
+                        x,
+                        y,
+                    }),
+                    swipe: None,
+                }
             }
             Phase::Cancelled => {
-                let (sx, sy, _) = self.touches.remove(&event.id)?;
-                Some(Event {
-                    id: event.id,
-                    phase: Phase::Cancelled,
-                    x: sx,
-                    y: sy,
-                })
+                let Some(state) = self.touches.remove(&event.id) else {
+                    return Input {
+                        event: None,
+                        swipe: None,
+                    };
+                };
+                Input {
+                    event: Some(Event {
+                        id: event.id,
+                        phase: Phase::Cancelled,
+                        x: state.start.0,
+                        y: state.start.1,
+                    }),
+                    swipe: None,
+                }
             }
         }
     }
@@ -681,7 +784,7 @@ mod tests {
 
     #[test]
     fn tap_filter_suppresses_jitter() {
-        let mut filter = TapFilter::default();
+        let mut filter = GestureFilter::default();
         let started = filter.feed(
             Event {
                 id: 1,
@@ -693,7 +796,7 @@ mod tests {
             2560.,
             720.,
         );
-        assert_eq!(started.unwrap().phase, Phase::Started);
+        assert_eq!(started.event.unwrap().phase, Phase::Started);
         let moved = filter.feed(
             Event {
                 id: 1,
@@ -705,20 +808,20 @@ mod tests {
             2560.,
             720.,
         );
-        assert!(moved.is_none());
-        let ended = filter
-            .feed(
-                Event {
-                    id: 1,
-                    phase: Phase::Ended,
-                    x: 0.503,
-                    y: 0.5,
-                },
-                Rotation::None,
-                2560.,
-                720.,
-            )
-            .unwrap();
+        assert!(moved.event.is_none());
+        let ended = filter.feed(
+            Event {
+                id: 1,
+                phase: Phase::Ended,
+                x: 0.503,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        assert!(ended.swipe.is_none());
+        let ended = ended.event.unwrap();
         assert_eq!(ended.phase, Phase::Ended);
         // Snaps back to the finger-down point so the tap hits where it began.
         assert!((ended.x - 1280.).abs() < 5.);
@@ -727,7 +830,7 @@ mod tests {
 
     #[test]
     fn tap_filter_allows_drags() {
-        let mut filter = TapFilter::default();
+        let mut filter = GestureFilter::default();
         filter.feed(
             Event {
                 id: 2,
@@ -750,7 +853,167 @@ mod tests {
             2560.,
             720.,
         );
-        assert!(moved.is_some());
+        assert!(moved.event.is_some());
+        assert!(moved.swipe.is_none());
+    }
+
+    #[test]
+    fn swipe_left_is_next_page() {
+        let mut filter = GestureFilter::default();
+        filter.feed(
+            Event {
+                id: 4,
+                phase: Phase::Started,
+                x: 0.8,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        filter.feed(
+            Event {
+                id: 4,
+                phase: Phase::Moved,
+                x: 0.6,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        let end = filter.feed(
+            Event {
+                id: 4,
+                phase: Phase::Ended,
+                x: 0.5,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        assert_eq!(end.swipe, Some(Swipe::Next));
+        // GPUI gets a cancel rather than a tap.
+        assert_eq!(end.event.unwrap().phase, Phase::Cancelled);
+    }
+
+    #[test]
+    fn touch_at_unchanged_position_uses_retained_coordinates() {
+        let mut d = Decoder::new(0, 16383, 0, 9599);
+        // First touch sets x=3199, y=4799 and lifts.
+        let events = frame(
+            &mut d,
+            &[
+                (EV_ABS, ABS_MT_SLOT, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, 101),
+                (EV_ABS, ABS_MT_POSITION_X, 3199),
+                (EV_ABS, ABS_MT_POSITION_Y, 4799),
+                (EV_SYN, SYN_REPORT, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, -1),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        assert_eq!(events.len(), 2);
+        // Second touch starts at the same spot: the kernel sends no position
+        // events at all because neither value changed.
+        let events = frame(
+            &mut d,
+            &[
+                (EV_ABS, ABS_MT_SLOT, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, 102),
+                (EV_SYN, SYN_REPORT, 0),
+                (EV_ABS, ABS_MT_POSITION_X, 4095),
+                (EV_SYN, SYN_REPORT, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, -1),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        let phases: Vec<Phase> = events.iter().map(|e| e.phase).collect();
+        assert_eq!(phases, [Phase::Started, Phase::Moved, Phase::Ended]);
+        assert_eq!(events[0].id, 102);
+        assert!((events[0].x - 3199. / 16383.).abs() < 0.001);
+        assert!((events[0].y - 4799. / 9599.).abs() < 0.001);
+        assert!((events[1].x - 4095. / 16383.).abs() < 0.001);
+    }
+
+    #[test]
+    fn swipe_right_is_previous_page() {
+        let mut filter = GestureFilter::default();
+        filter.feed(
+            Event {
+                id: 5,
+                phase: Phase::Started,
+                x: 0.2,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        let end = filter.feed(
+            Event {
+                id: 5,
+                phase: Phase::Ended,
+                x: 0.55,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        assert_eq!(end.swipe, Some(Swipe::Previous));
+    }
+
+    #[test]
+    fn diagonal_and_short_drags_are_not_swipes() {
+        let mut filter = GestureFilter::default();
+        filter.feed(
+            Event {
+                id: 6,
+                phase: Phase::Started,
+                x: 0.2,
+                y: 0.1,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        let end = filter.feed(
+            Event {
+                id: 6,
+                phase: Phase::Ended,
+                x: 0.32,
+                y: 0.65,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        assert_eq!(end.swipe, None);
+        filter.feed(
+            Event {
+                id: 7,
+                phase: Phase::Started,
+                x: 0.2,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        let end = filter.feed(
+            Event {
+                id: 7,
+                phase: Phase::Ended,
+                x: 0.23,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        assert_eq!(end.swipe, None);
     }
 
     #[test]
@@ -777,5 +1040,48 @@ mod tests {
         ]}"#;
         assert_eq!(parse_rotation(json), Rotation::Right);
         assert_eq!(parse_rotation("not json"), Rotation::None);
+    }
+}
+
+#[cfg(test)]
+mod swipe_sequence {
+    use super::*;
+
+    fn run(
+        decoder: &mut Decoder,
+        filter: &mut GestureFilter,
+        events: &[(u16, u16, i32)],
+    ) -> Vec<Swipe> {
+        let mut swipes = Vec::new();
+        for &(kind, code, value) in events {
+            for event in decoder.feed(kind, code, value) {
+                if let Some(swipe) = filter.feed(event, Rotation::None, 2560., 720.).swipe {
+                    swipes.push(swipe);
+                }
+            }
+        }
+        swipes
+    }
+
+    #[test]
+    fn two_swipes_in_one_device() {
+        let mut decoder = Decoder::new(0, 16383, 0, 9599);
+        let mut filter = GestureFilter::default();
+        let mut events = Vec::new();
+        for (id, from, to) in [(101, 12159, 3199), (102, 3199, 12159)] {
+            events.push((EV_ABS, ABS_MT_SLOT, 0));
+            events.push((EV_ABS, ABS_MT_TRACKING_ID, id));
+            events.push((EV_ABS, ABS_MT_POSITION_X, from));
+            events.push((EV_ABS, ABS_MT_POSITION_Y, 4799));
+            events.push((EV_SYN, SYN_REPORT, 0));
+            for i in 1..=10 {
+                events.push((EV_ABS, ABS_MT_POSITION_X, from + (to - from) * i / 10));
+                events.push((EV_SYN, SYN_REPORT, 0));
+            }
+            events.push((EV_ABS, ABS_MT_TRACKING_ID, -1));
+            events.push((EV_SYN, SYN_REPORT, 0));
+        }
+        let swipes = run(&mut decoder, &mut filter, &events);
+        assert_eq!(swipes, [Swipe::Next, Swipe::Previous]);
     }
 }

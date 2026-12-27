@@ -83,4 +83,8 @@ GPUI's Linux backends do not subscribe to Wayland `wl_touch` events, so the Edge
 
 While the widget display is running it takes an exclusive grab (`EVIOCGRAB`) of the touchscreen, so the compositor does not also act on the same fingers; the grab is released when the widget display stops. A small pixel deadband absorbs finger drift so ordinary taps are not mistaken for drags, while real drags still start scrolling. All contacts reported by the panel (15 hardware slots, 5 simultaneous fingers) are decoded; GPUI's tap recogniser handles one active finger at a time.
 
+Swipe left or right anywhere on the widget screen to go to the next or previous page. A swipe is mostly horizontal travel of at least 200 surface pixels; the shown page is saved to `settings.json`, so the control window follows it.
+
+Control taps respond at once: the play/pause icon, volume bars and mute buttons update optimistically in the frame of the tap, while the command reaches the player or mixer. Live state polls on its own fast loop over a persistent D-Bus connection (media every 100 ms, volume every 400 ms), separate from the slower sensor loop, and any control action wakes the sampler immediately. Players are ranked Playing, then Paused, then Stopped, so an idle browser session does not hide a paused music player.
+
 No firmware updates, undocumented vendor commands or input switching. The monitor advertises generic ports that may not exist on the device.
