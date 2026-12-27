@@ -3,6 +3,7 @@ mod feeds;
 mod live;
 mod render;
 mod slider;
+mod touch;
 mod ui;
 mod widgets;
 
@@ -11,8 +12,8 @@ use device::{MAX, PRESETS, Picture};
 use gpui::{prelude::*, *};
 use ksni::blocking::TrayMethods;
 use live::{Live, output};
-use slider::{Job, Reply};
 use serde::{Deserialize, Serialize};
+use slider::{Job, Reply};
 use std::{
     cell::Cell,
     fs,
@@ -20,9 +21,13 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     rc::Rc,
-    sync::{Arc, Mutex, mpsc::*},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc::*,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use widgets::{Kind, Layout, Widget};
 
@@ -156,8 +161,10 @@ fn sampler(state: State) {
         let mut live = Live::default();
         loop {
             live.sample();
-            let locked = output("loginctl", &["show-session", "self", "-p", "LockedHint", "--value"])
-                == "yes";
+            let locked = output(
+                "loginctl",
+                &["show-session", "self", "-p", "LockedHint", "--value"],
+            ) == "yes";
             if let Ok(mut s) = state.lock() {
                 s.live = live.clone();
                 s.locked = locked;
@@ -218,6 +225,7 @@ struct Panel {
     cfg: Config,
     layout: Layout,
     state: State,
+    touch: Option<touch::Device>,
     tab: usize,
     wpage: usize,
     sel: Option<u64>,
@@ -443,6 +451,7 @@ impl Panel {
             cfg,
             layout,
             state,
+            touch: touch::discover(),
             tab: 0,
             wpage: 0,
             sel: None,
@@ -650,9 +659,7 @@ impl Panel {
                 .args(if dir {
                     vec!["--directory".to_string()]
                 } else {
-                    vec![
-                        "--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp *.bmp".to_string(),
-                    ]
+                    vec!["--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp *.bmp".to_string()]
                 })
                 .output();
             let path = match zenity {
@@ -698,13 +705,33 @@ struct EdgeApp {
     layout: Arc<Mutex<Layout>>,
     page: usize,
     ticks: u64,
+    taps: Receiver<touch::Tap>,
+    handle: AnyWindowHandle,
+    rotation: Arc<AtomicU8>,
+    page_at: Instant,
 }
 impl EdgeApp {
-    fn new(cx: &mut Context<Self>, state: State, layout: Arc<Mutex<Layout>>) -> Self {
+    fn new(
+        cx: &mut Context<Self>,
+        state: State,
+        layout: Arc<Mutex<Layout>>,
+        handle: AnyWindowHandle,
+    ) -> Self {
+        let taps = touch::watch();
+        let rotation = Arc::new(AtomicU8::new(touch::Rotation::None.code()));
+        {
+            let rotation = rotation.clone();
+            thread::spawn(move || {
+                loop {
+                    rotation.store(touch::edge_rotation().code(), Ordering::Relaxed);
+                    thread::sleep(Duration::from_secs(5));
+                }
+            });
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(500))
+                    .timer(Duration::from_millis(120))
                     .await;
                 let alive = this.update(cx, |v, cx| {
                     let cfg = Config::load();
@@ -713,18 +740,76 @@ impl EdgeApp {
                         cx.quit();
                         return false;
                     }
+                    let mut refresh = false;
                     {
                         let mut l = v.layout.lock().unwrap();
                         if *l != cfg.layout {
                             *l = cfg.layout;
+                            refresh = true;
+                        }
+                    }
+                    if v.page_at.elapsed() >= Duration::from_secs(15) {
+                        let n = v.layout.lock().unwrap().pages.len().max(1);
+                        v.page = (v.page + 1) % n;
+                        v.page_at = Instant::now();
+                        refresh = true;
+                    }
+                    // Turn Edge touchscreen taps into clicks on this surface.
+                    while let Ok(tap) = v.taps.try_recv() {
+                        let rot = touch::Rotation::from_code(v.rotation.load(Ordering::Relaxed));
+                        let (sx, sy) = rot.map(tap.x, tap.y);
+                        let dispatched = v.handle.update(cx, |_, window, cx| {
+                            let size = window.viewport_size();
+                            let pos = point(
+                                px(sx * f32::from(size.width)),
+                                px(sy * f32::from(size.height)),
+                            );
+                            let modifiers = Modifiers::default();
+                            let moved = MouseMoveEvent {
+                                position: pos,
+                                pressed_button: None,
+                                modifiers,
+                            };
+                            window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+                            window.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: pos,
+                                    modifiers,
+                                    click_count: 1,
+                                    first_mouse: false,
+                                }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::MouseUp(MouseUpEvent {
+                                    button: MouseButton::Left,
+                                    position: pos,
+                                    modifiers,
+                                    click_count: 1,
+                                }),
+                                cx,
+                            );
+                            window.dispatch_event(
+                                PlatformInput::MouseMove(MouseMoveEvent {
+                                    position: pos,
+                                    pressed_button: None,
+                                    modifiers,
+                                }),
+                                cx,
+                            );
+                        });
+                        if dispatched.is_ok() {
+                            refresh = true;
                         }
                     }
                     v.ticks += 1;
-                    if v.ticks % 30 == 0 {
-                        let n = v.layout.lock().unwrap().pages.len().max(1);
-                        v.page = (v.page + 1) % n;
+                    if v.ticks % 4 == 0 {
+                        refresh = true;
                     }
-                    cx.notify();
+                    if refresh {
+                        cx.notify();
+                    }
                     true
                 });
                 if !matches!(alive, Ok(true)) {
@@ -738,6 +823,10 @@ impl EdgeApp {
             layout,
             page: 0,
             ticks: 0,
+            taps,
+            handle,
+            rotation,
+            page_at: Instant::now(),
         }
     }
 }
@@ -789,7 +878,8 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
     };
     let task = cx.open_window(opts, move |w, cx| {
         w.set_window_title("Xeneon Edge Display");
-        cx.new(|cx| EdgeApp::new(cx, s1, l1))
+        let handle = w.window_handle();
+        cx.new(move |cx| EdgeApp::new(cx, s1, l1, handle))
     });
     cx.spawn(async move |cx| {
         if let Err(e) = task.await {
@@ -803,7 +893,8 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
             cx.update(|cx| {
                 cx.open_window(opts, move |w, cx| {
                     w.set_window_title("Xeneon Edge Display");
-                    cx.new(|cx| EdgeApp::new(cx, state, layout))
+                    let handle = w.window_handle();
+                    cx.new(move |cx| EdgeApp::new(cx, state, layout, handle))
                 })
                 .detach_and_log_err(cx);
             });
@@ -868,6 +959,14 @@ fn main() {
             127
         }));
     }
+    if arg == "touch" {
+        println!("{}", touch::diagnose());
+        println!("Output rotation: {:?}", touch::edge_rotation());
+        if touch::discover().is_none() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if arg == "widgets" {
         let mut cfg = Config::load();
         let on = match std::env::args().nth(2).as_deref() {
@@ -904,7 +1003,7 @@ fn main() {
             }
             _ => {
                 println!(
-                    "xeneonlinux [status|on|off|toggle|reset|widgets on|off|day|night|gaming|game COMMAND]"
+                    "xeneonlinux [status|on|off|toggle|reset|touch|widgets on|off|day|night|gaming|game COMMAND]"
                 );
                 return;
             }

@@ -128,7 +128,10 @@ static CHATS: OnceLock<Mutex<HashMap<String, Arc<Mutex<Chat>>>>> = OnceLock::new
 pub fn chat(channel: &str) -> (Vec<ChatLine>, String) {
     let channel = channel.trim().trim_start_matches('#').to_lowercase();
     if channel.is_empty() {
-        return (Vec::new(), "Set a channel name in the widget settings".into());
+        return (
+            Vec::new(),
+            "Set a channel name in the widget settings".into(),
+        );
     }
     let map = CHATS.get_or_init(Default::default);
     let room = map
@@ -298,7 +301,11 @@ pub fn icon(name: &str) -> Option<PathBuf> {
             for t in themes {
                 for s in subs {
                     for ext in ["png", "svg"] {
-                        let p = d.join("icons").join(t).join(s).join(format!("{name}.{ext}"));
+                        let p = d
+                            .join("icons")
+                            .join(t)
+                            .join(s)
+                            .join(format!("{name}.{ext}"));
                         if p.exists() {
                             hit = Some(p);
                             break 'outer;
@@ -339,7 +346,10 @@ pub fn remote_image(url: &str) -> Option<PathBuf> {
         thread::spawn(move || {
             let _ = fs::create_dir_all(&dir);
             let tmp = path.with_extension("part");
-            crate::live::output("curl", &["-sfL", "-m", "8", "-o", tmp.to_str().unwrap_or(""), &url]);
+            crate::live::output(
+                "curl",
+                &["-sfL", "-m", "8", "-o", tmp.to_str().unwrap_or(""), &url],
+            );
             let _ = fs::rename(&tmp, &path);
         });
     }
@@ -383,12 +393,10 @@ pub fn gallery(dir: &str) -> Vec<PathBuf> {
             r.flatten()
                 .map(|e| e.path())
                 .filter(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| {
-                            ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
-                                .contains(&e.to_lowercase().as_str())
-                        })
+                    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+                            .contains(&e.to_lowercase().as_str())
+                    })
                 })
                 .collect()
         })

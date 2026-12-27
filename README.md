@@ -39,6 +39,7 @@ xeneonlinux night
 xeneonlinux gaming
 xeneonlinux widgets on
 xeneonlinux widgets off
+xeneonlinux touch
 ```
 
 For per-game standby, use `xeneonlinux game COMMAND [ARGS...]`. For Steam launch options use `xeneonlinux game %command%` if Steam can find the binary on its PATH, or use the full path to the binary. The wrapper waits for the launched process and restores power if the display was on initially. If the wrapper is forcibly killed, use `xeneonlinux on`.
@@ -72,4 +73,12 @@ The Edge's own system monitors, weather and web-based widgets (iCUE's HTML widge
 
 The display process picks the monitor whose aspect ratio matches 2560:720. On Wayland it uses layer shell; on X11 it falls back to a fullscreen window.
 
-No USB touch mapping, firmware updates, undocumented vendor commands or input switching. The monitor advertises generic ports that may not exist on the device.
+## Touchscreen
+
+The Edge's 5-point touch panel travels over its USB-C cable as a USB-HID multi-touch digitizer (Corsair `1b1c:1d0d`). The cable also powers the Edge, so it must be plugged into a USB data port on the PC (or the included USB-C to internal USB 2.0 header cable), not a charger-only port or a charge-only cable. Linux drives the digitizer with the `hid-multitouch` kernel module and publishes it as `/dev/input/eventN`; run `xeneonlinux touch` to see whether the PC can see it, which device it is and how the Edge output is rotated.
+
+GPUI's Linux backends do not forward touch screen events, so the Edge display reads the touchscreen device directly and turns single-finger taps into clicks on its own surface. That makes every interactive widget - media controls, volume bars, Launch App tiles, iFrame and YouTube shortcuts - respond to touch while the widget screen is on. Two or more fingers are treated as a gesture and ignored. Touch coordinates are mapped through the Edge output's rotation from `kscreen-doctor`.
+
+Kernel notes: the digitizer needs `hid-multitouch`, which is a module (`CONFIG_HID_MULTITOUCH=m`) on CachyOS and other distributions. After a kernel package update, reboot before expecting touch: the running kernel's module tree is replaced on disk, and modules that were not loaded at boot cannot load until the new kernel runs. On KDE Wayland, touch outside the widget screen is delivered by KWin; map the touchscreen to the Edge output under System Settings → Input Devices → Touchscreen if needed.
+
+No firmware updates, undocumented vendor commands or input switching. The monitor advertises generic ports that may not exist on the device.

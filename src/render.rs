@@ -89,7 +89,13 @@ fn fmt_time(c: &Ctx, h24: bool, seconds: bool) -> (String, &'static str) {
     (t, suffix)
 }
 
-fn button(c: &Ctx, id: String, glyph: &'static str, size: f32, f: impl Fn() + 'static) -> AnyElement {
+fn button(
+    c: &Ctx,
+    id: String,
+    glyph: &'static str,
+    size: f32,
+    f: impl Fn() + 'static,
+) -> AnyElement {
     let el = div()
         .id(SharedString::from(id))
         .flex()
@@ -134,7 +140,12 @@ fn empty(c: &Ctx, kind: Kind, hint: &'static str) -> Div {
                 .text_color(c.accent())
                 .child(kind.glyph()),
         )
-        .child(div().text_size(c.px(26.)).text_color(c.fg()).child(kind.name()))
+        .child(
+            div()
+                .text_size(c.px(26.))
+                .text_color(c.fg())
+                .child(kind.name()),
+        )
         .child(div().text_size(c.px(20.)).text_color(c.dim()).child(hint))
 }
 
@@ -257,47 +268,52 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .size_full()
                 .p(pad)
                 .child(
-                    canvas(|_, _, _| (), move |b, _, win, _| {
-                        let r = b.size.width.min(b.size.height) / 2.;
-                        let ctr = b.center();
-                        let unit = r / 100.;
-                        let at = |deg: f32, len: f32| {
-                            let a = (deg - 90.).to_radians();
-                            point(ctr.x + r * len * a.cos(), ctr.y + r * len * a.sin())
-                        };
-                        for i in 0..60 {
-                            let major = i % 5 == 0;
-                            let mut p = PathBuilder::stroke(unit * if major { 3.5 } else { 1.2 });
-                            p.move_to(at(i as f32 * 6., if major { 0.84 } else { 0.9 }));
-                            p.line_to(at(i as f32 * 6., 0.97));
-                            if let Ok(p) = p.build() {
-                                win.paint_path(p, if major { fg } else { dim });
+                    canvas(
+                        |_, _, _| (),
+                        move |b, _, win, _| {
+                            let r = b.size.width.min(b.size.height) / 2.;
+                            let ctr = b.center();
+                            let unit = r / 100.;
+                            let at = |deg: f32, len: f32| {
+                                let a = (deg - 90.).to_radians();
+                                point(ctr.x + r * len * a.cos(), ctr.y + r * len * a.sin())
+                            };
+                            for i in 0..60 {
+                                let major = i % 5 == 0;
+                                let mut p =
+                                    PathBuilder::stroke(unit * if major { 3.5 } else { 1.2 });
+                                p.move_to(at(i as f32 * 6., if major { 0.84 } else { 0.9 }));
+                                p.line_to(at(i as f32 * 6., 0.97));
+                                if let Ok(p) = p.build() {
+                                    win.paint_path(p, if major { fg } else { dim });
+                                }
                             }
-                        }
-                        let hand = |deg: f32, len: f32, width: f32, color: Rgba, win: &mut Window| {
-                            let mut p = PathBuilder::stroke(unit * width);
-                            p.move_to(at(deg + 180., 0.12));
-                            p.line_to(at(deg, len));
-                            if let Ok(p) = p.build() {
-                                win.paint_path(p, color);
+                            let hand =
+                                |deg: f32, len: f32, width: f32, color: Rgba, win: &mut Window| {
+                                    let mut p = PathBuilder::stroke(unit * width);
+                                    p.move_to(at(deg + 180., 0.12));
+                                    p.line_to(at(deg, len));
+                                    if let Ok(p) = p.build() {
+                                        win.paint_path(p, color);
+                                    }
+                                };
+                            let m = now.minute() as f32 + now.second() as f32 / 60.;
+                            let h = (now.hour() % 12) as f32 + m / 60.;
+                            hand(h * 30., 0.5, 7., fg, win);
+                            hand(m * 6., 0.75, 4.5, fg, win);
+                            if sec {
+                                hand(now.second() as f32 * 6., 0.85, 1.8, accent, win);
                             }
-                        };
-                        let m = now.minute() as f32 + now.second() as f32 / 60.;
-                        let h = (now.hour() % 12) as f32 + m / 60.;
-                        hand(h * 30., 0.5, 7., fg, win);
-                        hand(m * 6., 0.75, 4.5, fg, win);
-                        if sec {
-                            hand(now.second() as f32 * 6., 0.85, 1.8, accent, win);
-                        }
-                        let mut dot = PathBuilder::fill();
-                        let d = unit * 5.;
-                        dot.move_to(point(ctr.x + d, ctr.y));
-                        dot.arc_to(point(d, d), px(0.), false, true, point(ctr.x - d, ctr.y));
-                        dot.arc_to(point(d, d), px(0.), false, true, point(ctr.x + d, ctr.y));
-                        if let Ok(p) = dot.build() {
-                            win.paint_path(p, accent);
-                        }
-                    })
+                            let mut dot = PathBuilder::fill();
+                            let d = unit * 5.;
+                            dot.move_to(point(ctr.x + d, ctr.y));
+                            dot.arc_to(point(d, d), px(0.), false, true, point(ctr.x - d, ctr.y));
+                            dot.arc_to(point(d, d), px(0.), false, true, point(ctr.x + d, ctr.y));
+                            if let Ok(p) = dot.build() {
+                                win.paint_path(p, accent);
+                            }
+                        },
+                    )
                     .size_full(),
                 )
                 .into_any_element()
@@ -316,41 +332,44 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .child(title(c, sensor.name()))
                 .child(value(c, sensor, (tile.1 * 0.22).clamp(36., 110.)))
                 .child(
-                    canvas(|_, _, _| (), move |b, _, win, _| {
-                        if hist.len() < 2 {
-                            return;
-                        }
-                        let n = crate::live::HISTORY as f32 - 1.;
-                        let pts: Vec<_> = hist
-                            .iter()
-                            .enumerate()
-                            .map(|(i, v)| {
-                                let off = (crate::live::HISTORY - hist.len()) as f32;
-                                point(
-                                    b.origin.x + b.size.width * ((i as f32 + off) / n),
-                                    b.origin.y + b.size.height * (1. - (v / max).clamp(0., 1.)),
-                                )
-                            })
-                            .collect();
-                        let mut area = PathBuilder::fill();
-                        area.move_to(point(pts[0].x, b.bottom()));
-                        for p in &pts {
-                            area.line_to(*p);
-                        }
-                        area.line_to(point(pts[pts.len() - 1].x, b.bottom()));
-                        area.close();
-                        if let Ok(p) = area.build() {
-                            win.paint_path(p, Rgba { a: 0.22, ..accent });
-                        }
-                        let mut line = PathBuilder::stroke(px(2.));
-                        line.move_to(pts[0]);
-                        for p in &pts[1..] {
-                            line.line_to(*p);
-                        }
-                        if let Ok(p) = line.build() {
-                            win.paint_path(p, accent);
-                        }
-                    })
+                    canvas(
+                        |_, _, _| (),
+                        move |b, _, win, _| {
+                            if hist.len() < 2 {
+                                return;
+                            }
+                            let n = crate::live::HISTORY as f32 - 1.;
+                            let pts: Vec<_> = hist
+                                .iter()
+                                .enumerate()
+                                .map(|(i, v)| {
+                                    let off = (crate::live::HISTORY - hist.len()) as f32;
+                                    point(
+                                        b.origin.x + b.size.width * ((i as f32 + off) / n),
+                                        b.origin.y + b.size.height * (1. - (v / max).clamp(0., 1.)),
+                                    )
+                                })
+                                .collect();
+                            let mut area = PathBuilder::fill();
+                            area.move_to(point(pts[0].x, b.bottom()));
+                            for p in &pts {
+                                area.line_to(*p);
+                            }
+                            area.line_to(point(pts[pts.len() - 1].x, b.bottom()));
+                            area.close();
+                            if let Ok(p) = area.build() {
+                                win.paint_path(p, Rgba { a: 0.22, ..accent });
+                            }
+                            let mut line = PathBuilder::stroke(px(2.));
+                            line.move_to(pts[0]);
+                            for p in &pts[1..] {
+                                line.line_to(*p);
+                            }
+                            if let Ok(p) = line.build() {
+                                win.paint_path(p, accent);
+                            }
+                        },
+                    )
                     .flex_1()
                     .w_full(),
                 )
@@ -376,12 +395,15 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                                 .relative()
                                 .size(c.px(ring))
                                 .child(
-                                    canvas(|_, _, _| (), move |b, _, win, _| {
-                                        gauge(b, 1., track, win);
-                                        if ratio > 0.002 {
-                                            gauge(b, ratio, color, win);
-                                        }
-                                    })
+                                    canvas(
+                                        |_, _, _| (),
+                                        move |b, _, win, _| {
+                                            gauge(b, 1., track, win);
+                                            if ratio > 0.002 {
+                                                gauge(b, ratio, color, win);
+                                            }
+                                        },
+                                    )
                                     .absolute()
                                     .size_full(),
                                 )
@@ -406,7 +428,11 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                                             div()
                                                 .text_size(c.px(ring * 0.09))
                                                 .text_color(c.dim())
-                                                .child(format!("{} {}", sensor.name(), sensor.unit())),
+                                                .child(format!(
+                                                    "{} {}",
+                                                    sensor.name(),
+                                                    sensor.unit()
+                                                )),
                                         ),
                                 ),
                         ),
@@ -494,7 +520,13 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             let (lines, status) = feeds::chat(&s.channel);
             let size = 22.;
             let fit = ((tile.1 - 90.) / (size * 1.45)).max(1.) as usize;
-            let mut list = div().flex_1().flex().flex_col().justify_end().gap(c.px(4.)).overflow_hidden();
+            let mut list = div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .gap(c.px(4.))
+                .overflow_hidden();
             for l in lines.iter().skip(lines.len().saturating_sub(fit)) {
                 list = list.child(
                     div()
@@ -639,7 +671,11 @@ fn gauge(b: Bounds<Pixels>, ratio: f32, color: Rgba, win: &mut Window) {
 fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
     let l = c.live;
     let tall = tile.1 > tile.0 * 0.6;
-    let art_size = if tall { (tile.0 - 48.).min(tile.1 * 0.55) } else { tile.1 - 48. };
+    let art_size = if tall {
+        (tile.0 - 48.).min(tile.1 * 0.55)
+    } else {
+        tile.1 - 48.
+    };
     let art = div()
         .flex_none()
         .size(c.px(art_size))
@@ -694,7 +730,13 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .h(c.px(6.))
                 .rounded_full()
                 .bg(c.faint())
-                .child(div().h_full().rounded_full().bg(c.accent()).w(relative(progress))),
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .bg(c.accent())
+                        .w(relative(progress)),
+                ),
         )
         .child(
             div()
@@ -711,9 +753,13 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .items_center()
                 .justify_center()
                 .gap(c.px(24.))
-                .child(button(c, format!("prev-{}", w.id), "⏮", ctl * 0.8, move || {
-                    crate::live::media(p1.clone(), "Previous")
-                }))
+                .child(button(
+                    c,
+                    format!("prev-{}", w.id),
+                    "⏮",
+                    ctl * 0.8,
+                    move || crate::live::media(p1.clone(), "Previous"),
+                ))
                 .child(button(
                     c,
                     format!("play-{}", w.id),
@@ -721,28 +767,47 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                     ctl,
                     move || crate::live::media(p2.clone(), "PlayPause"),
                 ))
-                .child(button(c, format!("next-{}", w.id), "⏭", ctl * 0.8, move || {
-                    crate::live::media(p3.clone(), "Next")
-                })),
+                .child(button(
+                    c,
+                    format!("next-{}", w.id),
+                    "⏭",
+                    ctl * 0.8,
+                    move || crate::live::media(p3.clone(), "Next"),
+                )),
         );
     let body = div().size_full().p(c.px(24.)).flex().gap(c.px(28.));
     if tall {
-        body.flex_col().items_center().child(art).child(info).into_any_element()
+        body.flex_col()
+            .items_center()
+            .child(art)
+            .child(info)
+            .into_any_element()
     } else {
-        body.items_center().child(art).child(info).into_any_element()
+        body.items_center()
+            .child(art)
+            .child(info)
+            .into_any_element()
     }
 }
 
 fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
     let l = c.live;
     let rows = ((tile.1 - 90.) / 78.).max(1.) as usize;
-    let mut list = div().flex().flex_col().gap(c.px(14.)).child(title(c, "Volume Control"));
+    let mut list = div()
+        .flex()
+        .flex_col()
+        .gap(c.px(14.))
+        .child(title(c, "Volume Control"));
     let entries = std::iter::once((None, "Output".to_string(), String::new(), l.volume, l.muted))
-        .chain(
-            l.apps
-                .iter()
-                .map(|a| (Some(a.index), a.name.clone(), a.icon.clone(), a.volume, a.muted)),
-        )
+        .chain(l.apps.iter().map(|a| {
+            (
+                Some(a.index),
+                a.name.clone(),
+                a.icon.clone(),
+                a.volume,
+                a.muted,
+            )
+        }))
         .take(rows);
     for (n, (app, name, icon, vol, muted)) in entries.enumerate() {
         let mut bar = div().flex_1().flex().gap(c.px(4.)).h(c.px(28.));
@@ -779,7 +844,13 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .items_center()
                 .gap(c.px(14.))
                 .child(icon_el)
-                .child(div().w(c.px(170.)).truncate().text_size(c.px(22.)).child(name))
+                .child(
+                    div()
+                        .w(c.px(170.))
+                        .truncate()
+                        .text_size(c.px(22.))
+                        .child(name),
+                )
                 .child(bar)
                 .child(
                     div()
@@ -787,7 +858,11 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                         .text_right()
                         .text_size(c.px(20.))
                         .text_color(c.dim())
-                        .child(if muted { "Muted".into() } else { format!("{vol}%") }),
+                        .child(if muted {
+                            "Muted".into()
+                        } else {
+                            format!("{vol}%")
+                        }),
                 )
                 .child(button(
                     c,
@@ -798,7 +873,11 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 )),
         );
     }
-    div().size_full().p(c.px(24.)).child(list).into_any_element()
+    div()
+        .size_full()
+        .p(c.px(24.))
+        .child(list)
+        .into_any_element()
 }
 
 fn web(w: &Widget, c: &Ctx) -> AnyElement {
@@ -818,7 +897,9 @@ fn web(w: &Widget, c: &Ctx) -> AnyElement {
     let thumb = (w.kind == Kind::YouTube)
         .then(|| feeds::youtube_id(&s.path))
         .flatten()
-        .and_then(|id| feeds::remote_image(&format!("https://img.youtube.com/vi/{id}/hqdefault.jpg")));
+        .and_then(|id| {
+            feeds::remote_image(&format!("https://img.youtube.com/vi/{id}/hqdefault.jpg"))
+        });
     let url = s.path.clone();
     let face = div()
         .id(SharedString::from(format!("web-{}", w.id)))
@@ -841,13 +922,25 @@ fn web(w: &Widget, c: &Ctx) -> AnyElement {
                     div()
                         .size(c.px(88.))
                         .rounded_full()
-                        .bg(if w.kind == Kind::YouTube { rgb(0xff0033) } else { c.accent() })
-                        .text_color(rgb(if w.kind == Kind::YouTube { 0xffffff } else { 0x000000 }))
+                        .bg(if w.kind == Kind::YouTube {
+                            rgb(0xff0033)
+                        } else {
+                            c.accent()
+                        })
+                        .text_color(rgb(if w.kind == Kind::YouTube {
+                            0xffffff
+                        } else {
+                            0x000000
+                        }))
                         .flex()
                         .items_center()
                         .justify_center()
                         .text_size(c.px(36.))
-                        .child(if w.kind == Kind::YouTube { "▶" } else { "↗" }),
+                        .child(if w.kind == Kind::YouTube {
+                            "▶"
+                        } else {
+                            "↗"
+                        }),
                 )
                 .child(
                     div()
@@ -890,7 +983,8 @@ pub fn screen(layout: &Layout, page: usize, c: &Ctx) -> Div {
         for w in &p.widgets {
             let (_, _, fw, fh) = rect(w.slot, w.size, layout.portrait);
             let tile = (fw * sw - 2. * GAP, fh * sh - 2. * GAP);
-            root = root.child(place(w.slot, w.size, layout.portrait, c.scale).child(widget(w, c, tile)));
+            root = root
+                .child(place(w.slot, w.size, layout.portrait, c.scale).child(widget(w, c, tile)));
         }
     }
     root

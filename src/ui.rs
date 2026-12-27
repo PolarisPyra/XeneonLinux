@@ -12,7 +12,8 @@ const TEXT: u32 = 0xffffff;
 const MUTED: u32 = 0x9a9a9a;
 const TABS: [&str; 5] = ["Widgets", "Screen Setup", "Display", "Color", "Profiles"];
 const PALETTE: [u32; 10] = [
-    0x000000, 0x1f1f1f, 0x2b2b2b, 0xffffff, 0xebe81a, 0x407dfe, 0x37b6ff, 0xff4d4d, 0x4dd07a, 0x9147ff,
+    0x000000, 0x1f1f1f, 0x2b2b2b, 0xffffff, 0xebe81a, 0x407dfe, 0x37b6ff, 0xff4d4d, 0x4dd07a,
+    0x9147ff,
 ];
 
 fn row() -> Div {
@@ -68,7 +69,13 @@ fn btn(
             cx.notify()
         }))
 }
-fn swatch(color: u32, selected: bool, id: impl Into<ElementId>, cx: &mut Context<Panel>, f: impl Fn(&mut Panel) + 'static) -> Stateful<Div> {
+fn swatch(
+    color: u32,
+    selected: bool,
+    id: impl Into<ElementId>,
+    cx: &mut Context<Panel>,
+    f: impl Fn(&mut Panel) + 'static,
+) -> Stateful<Div> {
     div()
         .id(id)
         .size(px(22.))
@@ -96,7 +103,14 @@ impl Panel {
         let track = self.tracks[i].clone();
         row()
             .child(div().w(px(91.)).child(
-                ["Brightness", "Contrast", "Sharpness", "Red", "Green", "Blue"][i],
+                [
+                    "Brightness",
+                    "Contrast",
+                    "Sharpness",
+                    "Red",
+                    "Green",
+                    "Blue",
+                ][i],
             ))
             .child(btn(("dec", i), "−", false, cx, move |s, _| {
                 s.set_value(i, s.draft[i].saturating_sub(1))
@@ -115,18 +129,13 @@ impl Panel {
                             .size_full(),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .rounded_full()
-                            .h(px(6.))
-                            .bg(rgb(LINE))
-                            .child(
-                                div()
-                                    .rounded_full()
-                                    .bg(rgb(color))
-                                    .h_full()
-                                    .w(relative(ratio)),
-                            ),
+                        div().w_full().rounded_full().h(px(6.)).bg(rgb(LINE)).child(
+                            div()
+                                .rounded_full()
+                                .bg(rgb(color))
+                                .h_full()
+                                .w(relative(ratio)),
+                        ),
                     )
                     .child(
                         div()
@@ -281,8 +290,7 @@ impl Panel {
                             self.cfg.schedule,
                             cx,
                             |s, _| {
-                                if s.cfg.schedule
-                                    || s.cfg.profiles[..2].iter().all(Option::is_some)
+                                if s.cfg.schedule || s.cfg.profiles[..2].iter().all(Option::is_some)
                                 {
                                     s.cfg.schedule = !s.cfg.schedule;
                                     s.last_slot = None;
@@ -387,7 +395,11 @@ impl Panel {
         };
         let s = w.settings.clone();
         let mut c = colx().gap_3();
-        let path_input = |c: Div, placeholder: &'static str, target: Option<PickTarget>, dir: bool, cx: &mut Context<Panel>| {
+        let path_input = |c: Div,
+                          placeholder: &'static str,
+                          target: Option<PickTarget>,
+                          dir: bool,
+                          cx: &mut Context<Panel>| {
             let mut r = row().gap_2();
             r = r.child(self.field(format!("path-{id}"), Edit::Path, &s.path, placeholder, cx));
             if let Some(target) = target {
@@ -435,20 +447,19 @@ impl Panel {
                     cx,
                 );
                 let mut delay = row().gap_2().child(label("Slideshow delay").flex_1());
-                delay = delay.child(btn(
-                    format!("ddec-{id}"),
-                    "−",
-                    false,
-                    cx,
-                    move |s, _| {
-                        if let Some(w) = s.layout.widget_mut(id) {
-                            w.settings.delay = w.settings.delay.saturating_sub(1).max(1);
-                        }
-                        s.save();
-                        s.sync_edge();
-                    },
-                ));
-                delay = delay.child(div().w(px(64.)).text_center().child(format!("{} s", s.delay)));
+                delay = delay.child(btn(format!("ddec-{id}"), "−", false, cx, move |s, _| {
+                    if let Some(w) = s.layout.widget_mut(id) {
+                        w.settings.delay = w.settings.delay.saturating_sub(1).max(1);
+                    }
+                    s.save();
+                    s.sync_edge();
+                }));
+                delay = delay.child(
+                    div()
+                        .w(px(64.))
+                        .text_center()
+                        .child(format!("{} s", s.delay)),
+                );
                 delay = delay.child(btn(format!("dinc-{id}"), "+", false, cx, move |s, _| {
                     if let Some(w) = s.layout.widget_mut(id) {
                         w.settings.delay = (w.settings.delay + 1).min(120);
@@ -488,27 +499,21 @@ impl Panel {
                     let name = app.name.clone();
                     let key = name.clone();
                     c = c.child(
-                        row().child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .child(name),
-                        )
-                        .child(btn(
-                            format!("rmapp-{id}-{i}"),
-                            "Remove",
-                            false,
-                            cx,
-                            move |s, _| {
-                                if let Some(w) = s.layout.widget_mut(id) {
-                                    w.settings.apps.retain(|a| a.name != key);
-                                }
-                                s.save();
-                                s.sync_edge();
-                            },
-                        )),
+                        row()
+                            .child(div().flex_1().min_w_0().truncate().text_sm().child(name))
+                            .child(btn(
+                                format!("rmapp-{id}-{i}"),
+                                "Remove",
+                                false,
+                                cx,
+                                move |s, _| {
+                                    if let Some(w) = s.layout.widget_mut(id) {
+                                        w.settings.apps.retain(|a| a.name != key);
+                                    }
+                                    s.save();
+                                    s.sync_edge();
+                                },
+                            )),
                     );
                 }
                 c = c.child(self.field(
@@ -544,7 +549,14 @@ impl Panel {
                             .rounded(px(4.))
                             .cursor_pointer()
                             .hover(|d| d.bg(rgb(HI)))
-                            .child(div().flex_1().min_w_0().truncate().text_sm().child(app.name.clone()))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .child(app.name.clone()),
+                            )
                             .child(div().text_xs().text_color(rgb(YELLOW)).child("+"))
                             .on_click(cx.listener(move |s, _, _, cx| {
                                 if let Some(w) = s.layout.widget_mut(id) {
@@ -587,23 +599,24 @@ impl Panel {
             Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock
         ) {
             let secs = s.seconds;
-            c = c.child(
-                row().justify_between().child("Show seconds").child(btn(
-                    format!("secs-{id}"),
-                    if secs { "On" } else { "Off" },
-                    secs,
-                    cx,
-                    move |s, _| {
-                        if let Some(w) = s.layout.widget_mut(id) {
-                            w.settings.seconds = !w.settings.seconds;
-                        }
-                        s.save();
-                        s.sync_edge();
-                    },
-                )),
-            );
+            c = c.child(row().justify_between().child("Show seconds").child(btn(
+                format!("secs-{id}"),
+                if secs { "On" } else { "Off" },
+                secs,
+                cx,
+                move |s, _| {
+                    if let Some(w) = s.layout.widget_mut(id) {
+                        w.settings.seconds = !w.settings.seconds;
+                    }
+                    s.save();
+                    s.sync_edge();
+                },
+            )));
         }
-        if matches!(kind, Kind::Media | Kind::VolumeControl | Kind::Notifications) {
+        if matches!(
+            kind,
+            Kind::Media | Kind::VolumeControl | Kind::Notifications
+        ) {
             c = c.child(label(kind.info()));
         }
         c
@@ -632,13 +645,7 @@ impl Panel {
         ))
     }
 
-    fn sensor_picker(
-        &self,
-        id: u64,
-        slot: usize,
-        current: Sensor,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    fn sensor_picker(&self, id: u64, slot: usize, current: Sensor, cx: &mut Context<Self>) -> Div {
         let mut chips = div().flex().flex_wrap().gap_2();
         for sensor in SENSORS {
             chips = chips.child(btn(
@@ -666,7 +673,12 @@ impl Panel {
         let mut body = colx().gap_4().child(
             row()
                 .justify_between()
-                .child(row().gap_3().child(glyph_tile(kind, true)).child(heading(kind.name())))
+                .child(
+                    row()
+                        .gap_3()
+                        .child(glyph_tile(kind, true))
+                        .child(heading(kind.name())),
+                )
                 .child(btn(("done", id), "Done", false, cx, |s, _| s.select(None))),
         );
         body = body.child(self.settings(id, kind, cx));
@@ -689,26 +701,43 @@ impl Panel {
         }
         body = body
             .child(colx().gap_1().child(label("Size")).child(sizes))
-            .child(row().justify_between().child(label(format!("Anchor slot {}", slot + 1))).child(
-                btn(("delete", id), "Delete Widget", false, cx, move |s, _| {
-                    s.layout.remove(id);
-                    s.select(None);
-                    s.save();
-                    s.sync_edge();
-                }),
-            ));
+            .child(
+                row()
+                    .justify_between()
+                    .child(label(format!("Anchor slot {}", slot + 1)))
+                    .child(btn(
+                        ("delete", id),
+                        "Delete Widget",
+                        false,
+                        cx,
+                        move |s, _| {
+                            s.layout.remove(id);
+                            s.select(None);
+                            s.save();
+                            s.sync_edge();
+                        },
+                    )),
+            );
         card().child(body)
     }
 
     fn adding_panel(&self, kind: Kind, cx: &mut Context<Self>) -> Div {
         let page = self.layout.pages.get(self.wpage);
         let fits = page.is_some_and(|p| p.fits_for(kind));
-        let body = colx().gap_3()
+        let body = colx()
+            .gap_3()
             .child(
                 row()
                     .justify_between()
-                    .child(row().gap_3().child(glyph_tile(kind, true)).child(heading(kind.name())))
-                    .child(btn("cancel-add", "Cancel", false, cx, |s, _| s.adding = None)),
+                    .child(
+                        row()
+                            .gap_3()
+                            .child(glyph_tile(kind, true))
+                            .child(heading(kind.name())),
+                    )
+                    .child(btn("cancel-add", "Cancel", false, cx, |s, _| {
+                        s.adding = None
+                    })),
             )
             .child(label(kind.info()))
             .child(label(format!(
@@ -946,7 +975,9 @@ impl Panel {
                         },
                     )),
             )
-            .child(label("Tip: point the desktop wallpaper on the Edge to black for the cleanest look."));
+            .child(label(
+                "Tip: point the desktop wallpaper on the Edge to black for the cleanest look.",
+            ));
 
         let mut pages = colx().gap_2().child(heading("Pages"));
         for (i, pg) in l.pages.iter().enumerate() {
@@ -957,11 +988,16 @@ impl Panel {
                     .child(label(format!("{} widget(s)", pg.widgets.len()))),
             );
         }
-        pages = pages.child(row().gap_2().child(btn("addpage2", "+ Add Page", false, cx, |s, _| {
-            s.layout.pages.push(widgets::Page::default());
-            s.save();
-            s.sync_edge();
-        })));
+        pages =
+            pages.child(
+                row()
+                    .gap_2()
+                    .child(btn("addpage2", "+ Add Page", false, cx, |s, _| {
+                        s.layout.pages.push(widgets::Page::default());
+                        s.save();
+                        s.sync_edge();
+                    })),
+            );
 
         let mut theme_rows = colx().gap_2();
         for (name, field, current) in [
@@ -1000,7 +1036,8 @@ impl Panel {
             .child(heading("Screens Personalization"))
             .child(label("Device background"))
             .child(
-                row().gap_2()
+                row()
+                    .gap_2()
                     .child(self.field(
                         "wallpaper".into(),
                         Edit::Wallpaper,
@@ -1020,18 +1057,35 @@ impl Panel {
             .child(theme_rows)
             .child(transparency)
             .child(
-                row().justify_between().child(label("Restore the iCUE look")).child(btn(
-                    "theme-reset",
-                    "Reset to Default",
-                    false,
-                    cx,
-                    |s, _| {
+                row()
+                    .justify_between()
+                    .child(label("Restore the iCUE look"))
+                    .child(btn("theme-reset", "Reset to Default", false, cx, |s, _| {
                         s.layout.theme = widgets::Theme::default();
                         s.layout.wallpaper.clear();
                         s.save();
                         s.sync_edge();
-                    },
-                )),
+                    })),
+            );
+
+        let touch = card()
+            .child(heading("Touchscreen"))
+            .child(div().text_color(rgb(TEXT)).child(touch::diagnose()))
+            .child(label(if self.touch.is_some() {
+                "Taps on the widget screen act as clicks, using the output rotation from KDE."
+            } else {
+                "While the touchscreen is missing from Linux, taps on the Edge cannot be read."
+            }))
+            .child(
+                row()
+                    .gap_2()
+                    .child(btn("touch-rescan", "Check again", false, cx, |s, _| {
+                        s.touch = touch::discover();
+                        s.msg = match &s.touch {
+                            Some(d) => format!("Touchscreen: {}", d.name),
+                            None => "No Edge touchscreen found".into(),
+                        };
+                    })),
             );
 
         colx()
@@ -1039,10 +1093,13 @@ impl Panel {
             .child(
                 card()
                     .child(heading("Display mode"))
-                    .child(label("Match how the Edge is rotated in your desktop settings."))
+                    .child(label(
+                        "Match how the Edge is rotated in your desktop settings.",
+                    ))
                     .child(mode),
             )
             .child(show)
+            .child(touch)
             .child(card().child(pages))
             .child(personalization)
     }
@@ -1072,7 +1129,9 @@ impl Panel {
                     .border_l_2()
                     .border_color(rgb(if active { YELLOW } else { SIDEBAR }))
                     .when(active, |d| d.bg(rgb(MAIN)).text_color(rgb(TEXT)))
-                    .when(!active, |d| d.text_color(rgb(0xc8c8c8)).hover(|d| d.bg(rgb(0x1a1a1a))))
+                    .when(!active, |d| {
+                        d.text_color(rgb(0xc8c8c8)).hover(|d| d.bg(rgb(0x1a1a1a)))
+                    })
                     .text_sm()
                     .child(name)
                     .on_click(cx.listener(move |s, _, _, cx| {
@@ -1106,7 +1165,12 @@ impl Panel {
                                     .font_weight(FontWeight::BOLD)
                                     .child("XENEON EDGE"),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("Dashboard LCD")),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Dashboard LCD"),
+                            ),
                     ),
             )
             .child(nav)
@@ -1118,18 +1182,13 @@ impl Panel {
                     .child(
                         row()
                             .gap_2()
-                            .child(
-                                div()
-                                    .size(px(9.))
-                                    .rounded_full()
-                                    .bg(rgb(if on {
-                                        0x4dd07a
-                                    } else if self.on == Some(false) {
-                                        0xffaf85
-                                    } else {
-                                        MUTED
-                                    })),
-                            )
+                            .child(div().size(px(9.)).rounded_full().bg(rgb(if on {
+                                0x4dd07a
+                            } else if self.on == Some(false) {
+                                0xffaf85
+                            } else {
+                                MUTED
+                            })))
                             .child(label(match self.on {
                                 Some(true) => "Display on",
                                 Some(false) => "Standby",
@@ -1137,7 +1196,8 @@ impl Panel {
                             })),
                     )
                     .child(
-                        row().gap_2()
+                        row()
+                            .gap_2()
                             .child(btn("refresh", "Refresh", false, cx, |s, _| {
                                 s.do_action(Action::Read)
                             }))
@@ -1163,24 +1223,26 @@ impl Panel {
             .border_b_1()
             .border_color(rgb(0x0a0a0a))
             .child(heading(TABS[self.tab.min(TABS.len() - 1)]))
-            .child(
-                row().gap_2().child(btn(
-                    "edge-toggle",
-                    if l.show { "Widgets on Edge: On" } else { "Widgets on Edge: Off" },
-                    l.show,
-                    cx,
-                    |s, _| {
-                        s.layout.show = !s.layout.show;
-                        s.save();
-                        s.sync_edge();
-                        s.msg = if s.layout.show {
-                            "Widget display started".into()
-                        } else {
-                            "Widget display stopped".into()
-                        };
-                    },
-                )),
-            )
+            .child(row().gap_2().child(btn(
+                "edge-toggle",
+                if l.show {
+                    "Widgets on Edge: On"
+                } else {
+                    "Widgets on Edge: Off"
+                },
+                l.show,
+                cx,
+                |s, _| {
+                    s.layout.show = !s.layout.show;
+                    s.save();
+                    s.sync_edge();
+                    s.msg = if s.layout.show {
+                        "Widget display started".into()
+                    } else {
+                        "Widget display stopped".into()
+                    };
+                },
+            )))
     }
 }
 

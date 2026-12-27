@@ -359,12 +359,10 @@ impl Layout {
         Some(id)
     }
     pub fn find(&self, id: u64) -> Option<(usize, usize)> {
-        self.pages.iter().enumerate().find_map(|(pi, p)| {
-            p.widgets
-                .iter()
-                .position(|w| w.id == id)
-                .map(|wi| (pi, wi))
-        })
+        self.pages
+            .iter()
+            .enumerate()
+            .find_map(|(pi, p)| p.widgets.iter().position(|w| w.id == id).map(|wi| (pi, wi)))
     }
     pub fn widget_mut(&mut self, id: u64) -> Option<&mut Widget> {
         let (p, w) = self.find(id)?;

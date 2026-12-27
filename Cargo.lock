@@ -6254,6 +6254,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "ksni",
+ "libc",
  "serde",
  "serde_json",
 ]

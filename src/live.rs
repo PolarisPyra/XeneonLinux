@@ -59,19 +59,24 @@ fn sys(name: &str) -> String {
 }
 /// First temperature input of the hwmon device called `name`, in °C.
 fn hwmon(name: &str) -> Option<f32> {
-    fs::read_dir("/sys/class/hwmon").ok()?.flatten().find_map(|d| {
-        let p = d.path();
-        (fs::read_to_string(p.join("name")).ok()?.trim() == name)
-            .then(|| fs::read_to_string(p.join("temp1_input")).ok())
-            .flatten()
-            .and_then(|v| v.trim().parse::<f32>().ok())
-            .map(|v| v / 1000.)
-    })
+    fs::read_dir("/sys/class/hwmon")
+        .ok()?
+        .flatten()
+        .find_map(|d| {
+            let p = d.path();
+            (fs::read_to_string(p.join("name")).ok()?.trim() == name)
+                .then(|| fs::read_to_string(p.join("temp1_input")).ok())
+                .flatten()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .map(|v| v / 1000.)
+        })
 }
 pub fn cache_dir() -> PathBuf {
     std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache"))
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache")
+        })
         .join("xeneonlinux")
 }
 /// Resolve MPRIS art to a local file, downloading remote covers once into the cache.
@@ -237,10 +242,7 @@ impl Live {
                     .as_str()
                     .or(props["media.name"].as_str())?
                     .to_string();
-                let volume = i["volume"]
-                    .as_object()?
-                    .values()
-                    .next()?["value_percent"]
+                let volume = i["volume"].as_object()?.values().next()?["value_percent"]
                     .as_str()?
                     .trim_end_matches('%')
                     .parse()
