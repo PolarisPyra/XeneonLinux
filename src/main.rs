@@ -504,6 +504,8 @@ struct Panel {
     move_target: Option<usize>,
     tab: usize,
     wpage: usize,
+    /// Current page of the Create Widget catalog.
+    pub(crate) cat_page: usize,
     sel: Option<u64>,
     adding: Option<Kind>,
     editing: Option<Edit>,
@@ -812,6 +814,7 @@ impl Panel {
             move_target: None,
             tab: 0,
             wpage: layout_page,
+            cat_page: 0,
             sel: None,
             adding: None,
             editing: None,

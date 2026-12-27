@@ -348,11 +348,32 @@ impl Panel {
             )
     }
 
-    fn catalog(&self, cx: &mut Context<Self>) -> Div {
+    /// Row pitch of one Create Widget entry (tile + padding + list gap), and
+    /// the height of everything around the rows in the side panel: window
+    /// chrome, card padding, the heading, description and pager row.
+    fn catalog_per_page(viewport_height: f32) -> usize {
+        const ROW: f32 = 62.;
+        // Window chrome (topbar, footer, body padding), card padding and the
+        // heading/description/pager above and below the rows.
+        const CHROME: f32 = 300.;
+        let rows = ((viewport_height - CHROME) / ROW).floor() as usize;
+        rows.clamp(3, widgets::CATALOG.len())
+    }
+
+    fn catalog(&self, per_page: usize, cx: &mut Context<Self>) -> Div {
+        let total = widgets::CATALOG.len();
+        let per_page = per_page.max(1);
+        let pages = total.div_ceil(per_page);
+        let page = self.cat_page.min(pages.saturating_sub(1));
         let mut list = colx().gap_2().child(heading("Create Widget")).child(label(
             "Choose a widget type, then place it on the Edge screen.",
         ));
-        for kind in widgets::CATALOG {
+        for kind in widgets::CATALOG
+            .iter()
+            .skip(page * per_page)
+            .take(per_page)
+            .copied()
+        {
             list = list.child(
                 div()
                     .id(format!("cat-{}", kind as usize))
@@ -381,6 +402,26 @@ impl Panel {
                         s.select(None);
                         s.adding = Some(kind);
                         cx.notify();
+                    })),
+            );
+        }
+        if pages > 1 {
+            list = list.child(
+                row()
+                    .justify_between()
+                    .child(btn("cat-prev", "‹ Prev", false, cx, move |s, _| {
+                        s.cat_page = s.cat_page.saturating_sub(1);
+                    }))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "{}–{} of {}  ·  Page {} of {}",
+                        page * per_page + 1,
+                        ((page + 1) * per_page).min(total),
+                        total,
+                        page + 1,
+                        pages
+                    )))
+                    .child(btn("cat-next", "Next ›", false, cx, move |s, _| {
+                        s.cat_page = (s.cat_page + 1).min(pages - 1);
                     })),
             );
         }
@@ -663,9 +704,9 @@ impl Panel {
         chips
     }
 
-    fn configure(&self, id: u64, cx: &mut Context<Self>) -> Div {
+    fn configure(&self, id: u64, per_page: usize, cx: &mut Context<Self>) -> Div {
         let Some(w) = self.widget(id) else {
-            return self.catalog(cx);
+            return self.catalog(per_page, cx);
         };
         let (kind, size, slot) = (w.kind, w.size, w.slot);
         let mut body = colx().gap_4().child(
@@ -750,13 +791,13 @@ impl Panel {
         card().child(body)
     }
 
-    fn side(&self, cx: &mut Context<Self>) -> Div {
+    fn side(&self, per_page: usize, cx: &mut Context<Self>) -> Div {
         let inner = if let Some(kind) = self.adding {
             self.adding_panel(kind, cx)
         } else if let Some(id) = self.sel {
-            self.configure(id, cx)
+            self.configure(id, per_page, cx)
         } else {
-            self.catalog(cx)
+            self.catalog(per_page, cx)
         };
         div().flex_none().w(px(400.)).child(inner)
     }
@@ -981,11 +1022,12 @@ impl Panel {
                 }))
         });
 
+        let per_page = Self::catalog_per_page(f32::from(w.viewport_size().height));
         row()
             .items_start()
             .gap_5()
             .child(div().flex_1().min_w_0().child(left))
-            .child(self.side(cx))
+            .child(self.side(per_page, cx))
     }
 
     fn screen_setup(&self, cx: &mut Context<Self>) -> Div {
