@@ -913,16 +913,43 @@ pub fn fader_percent(top: f32, height: f32, y: f32) -> u32 {
     (fraction * FADER_MAX).round() as u32
 }
 
-/// Reference fader geometry from Viper Mixer: groove height, ribbed cap plus
-/// its dark base, and the LED column and guide line offsets from the groove.
-const FADER_REF: f32 = 259.;
-const FADER_CAP_H: f32 = 51.;
-const FADER_CAP_W: f32 = 22.;
+/// Reference fader geometry measured from Viper Mixer at its native size: the
+/// fader lane is 351 px tall, the groove sits inset with room above and below,
+/// the ribbed cap is 47 x 21 px, and 13 LED dots run down the left.
+const FADER_REF: f32 = 351.;
+const FADER_TOP_GAP: f32 = 34.;
+const FADER_GROOVE_H: f32 = 258.;
+const FADER_CAP_H: f32 = 47.;
+const FADER_CAP_W: f32 = 21.;
 const FADER_DOTS: usize = 13;
 
-/// Travel (groove height minus the cap) in pixels for a fader lane of `height`.
+/// Viper Mixer palette: dark chrome, flat sections, thin dividers, amber level
+/// accents and a green "playing" indicator.
+const V_BG: u32 = 0x0f0f10;
+const V_HEAD_TOP: u32 = 0x2c2c2f;
+const V_HEAD_BOT: u32 = 0x252527;
+const V_FADER: u32 = 0x29292b;
+const V_LINE: u32 = 0x1b1b1d;
+const V_TEXT: u32 = 0xdedee0;
+const V_TEXT2: u32 = 0xa9a9ae;
+const V_DIM: u32 = 0x707076;
+const V_AMBER: u32 = 0xf5a524;
+const V_GREEN: u32 = 0x3dd68c;
+
+/// Vertical scale of the fader artwork for a lane `height`; floored so small
+/// widgets still get a chunky, readable fader.
+fn fader_scale(height: f32) -> f32 {
+    (height / FADER_REF).max(0.62)
+}
+
+/// Distance from the lane top to the cap's centre at maximum volume.
+fn fader_top_offset(height: f32) -> f32 {
+    (FADER_TOP_GAP + 4.5) * fader_scale(height)
+}
+
+/// Distance the cap centre travels from zero to maximum volume.
 fn fader_travel(height: f32) -> f32 {
-    (height - FADER_CAP_H * height / FADER_REF).max(1.)
+    (FADER_GROOVE_H - 9.) * fader_scale(height)
 }
 
 /// Apply a pointer position on a fader track to its channel's volume.
@@ -934,8 +961,7 @@ fn fader_apply(
     window: &mut Window,
 ) {
     let height = f32::from(bounds.size.height);
-    let cap_h = FADER_CAP_H * height / FADER_REF;
-    let top = f32::from(bounds.origin.y) + cap_h / 2.;
+    let top = f32::from(bounds.origin.y) + fader_top_offset(height);
     let percent = fader_percent(top, fader_travel(height), f32::from(y));
     let unchanged = state.lock().ok().is_some_and(|s| match app {
         None => s.live.volume == percent,
@@ -991,26 +1017,6 @@ fn fader_scroll(
     window.refresh();
 }
 
-/// Lighten (positive) or darken (negative) a colour, keeping its alpha.
-pub(crate) fn tint(color: Rgba, amount: f32) -> Rgba {
-    if amount >= 0. {
-        Rgba {
-            r: color.r + (1. - color.r) * amount,
-            g: color.g + (1. - color.g) * amount,
-            b: color.b + (1. - color.b) * amount,
-            a: color.a,
-        }
-    } else {
-        let k = 1. + amount;
-        Rgba {
-            r: color.r * k,
-            g: color.g * k,
-            b: color.b * k,
-            a: color.a,
-        }
-    }
-}
-
 /// Paint a filled disc centred at (cx, cy) with radius r (all in window px).
 fn disc(cx: f32, cy: f32, r: f32, color: Rgba, win: &mut Window) {
     if r <= 0.2 {
@@ -1034,27 +1040,31 @@ fn paint_rect(x: f32, y: f32, w: f32, h: f32, color: Rgba, win: &mut Window) {
 /// dots on the left, a dark recessed groove with a glossy amber fill, a ribbed
 /// metallic cap, and a split guide line on the right.
 fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) {
-    let k = f32::from(b.size.height) / FADER_REF;
-    if k <= 0.01 {
+    let h = f32::from(b.size.height);
+    if h <= 1. {
         return;
     }
+    let k = fader_scale(h);
     let ox = f32::from(b.origin.x);
     let oy = f32::from(b.origin.y);
-    let h = f32::from(b.size.height);
     let cx = ox + f32::from(b.size.width) / 2.;
-    let bottom = oy + h;
 
+    let groove_top = oy + FADER_TOP_GAP * k;
+    let groove_h = FADER_GROOVE_H * k;
+    let groove_bottom = groove_top + groove_h;
     let cap_h = FADER_CAP_H * k;
     let cap_w = FADER_CAP_W * k;
-    let cap_top = oy + (h - cap_h) * (1. - fraction.clamp(0., 1.));
-    let cap_cy = cap_top + cap_h / 2.;
+    // Cap centre travels from just under the groove top to just above its foot,
+    // so the cap overhangs the groove slightly at both ends as it does in Viper.
+    let cap_cy = groove_top + 4.5 * k + fader_travel(h) * (1. - fraction.clamp(0., 1.));
+    let cap_top = cap_cy - cap_h / 2.;
 
-    // 1. Guide line right of the groove, broken near 40% from the top.
+    // 1. Guide line right of the groove, broken a little past halfway down.
     let gx = cx + 25.5 * k;
     let gw = 2. * k;
-    let gtop = oy + 4. * k;
-    let gbot = bottom - 3. * k;
-    let gap_c = oy + 0.406 * h;
+    let gtop = groove_top + 4. * k;
+    let gbot = groove_bottom - 3. * k;
+    let gap_c = groove_top + 0.548 * groove_h;
     let gap_h = 6. * k;
     let guide = rgba(0x47474bff);
     paint_rect(
@@ -1074,14 +1084,15 @@ fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) 
         win,
     );
 
-    // 2. LED dot column left of the groove: dots at or below the cap light up.
+    // 2. LED dot column left of the groove, from the cap's maximum position to
+    // near the groove's foot; a dot lights once the cap reaches it.
     let led_x = cx - 27. * k;
-    let first = oy + 3. * k;
-    let last = bottom - 22. * k;
+    let first = groove_top + 4.5 * k;
+    let last = groove_bottom - 21. * k;
     for i in 0..FADER_DOTS {
         let t = i as f32 / (FADER_DOTS - 1) as f32;
         let dy = first + (last - first) * t;
-        if !muted && dy >= cap_cy {
+        if !muted && dy + 0.5 * k >= cap_cy {
             disc(led_x, dy, 6.4 * k, rgba(0xff9a3c1c), win);
             disc(led_x, dy, 4.4 * k, rgba(0xff9a3c33), win);
             disc(led_x, dy, 2.6 * k, rgb(0xff9a3c), win);
@@ -1089,26 +1100,26 @@ fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) 
             disc(led_x, dy, 2.5 * k, rgba(0x47474bff), win);
         }
     }
-    // Small black zero marker at the bottom of the scale.
-    disc(led_x, bottom - 3.2 * k, 1.7 * k, rgb(0x0a0a0b), win);
+    // Small black zero marker below the lowest LED.
+    disc(led_x, last + 11. * k, 1.8 * k, rgb(0x0a0a0b), win);
 
     // 3. Recessed groove: light outline ring around a dark interior.
     let groove_w = 7. * k;
     let groove = Bounds::new(
-        point(px(cx - groove_w / 2.), px(oy)),
-        size(px(groove_w), px(h)),
+        point(px(cx - groove_w / 2.), px(groove_top)),
+        size(px(groove_w), px(groove_h)),
     );
     win.paint_quad(fill(groove, rgba(0x47474aff)).corner_radii(px(groove_w / 2.)));
     let inner_w = groove_w - 2. * k;
     let inner = Bounds::new(
-        point(px(cx - inner_w / 2.), px(oy + 1. * k)),
-        size(px(inner_w), px((h - 2. * k).max(0.))),
+        point(px(cx - inner_w / 2.), px(groove_top + 1. * k)),
+        size(px(inner_w), px((groove_h - 2. * k).max(0.))),
     );
     win.paint_quad(fill(inner, rgb(0x141415)).corner_radii(px(inner_w / 2.)));
 
     // 4. Glossy amber level fill from the cap down to the groove's foot.
     let fill_top = cap_cy;
-    let fill_h = bottom - 2. * k - fill_top;
+    let fill_h = groove_bottom - 2. * k - fill_top;
     if fill_h > 0.5 {
         let (edge, mid, core) = if muted {
             (0x3c3c40ff, 0x5a5a60ff, 0x8a8a90ff)
@@ -1218,37 +1229,37 @@ struct Channel {
     icon: String,
     volume: u32,
     muted: bool,
+    /// Placeholder column that pads the bank to the slot count.
+    empty: bool,
 }
 
-/// Round neumorphic button for the mixer: a softly raised surface, accented
-/// when `active`.
-fn mixer_button(
+/// Round power-style button for a channel, after Viper Mixer's channel power
+/// button: a dark raised disc that turns amber-outlined when active (muted).
+fn power_button(
     c: &Ctx,
     id: String,
     icon: Icon,
     size: f32,
     active: bool,
+    enabled: bool,
     f: impl Fn() + 'static,
 ) -> AnyElement {
     let unit = |v: f32| c.px(v);
-    let text = c.theme.text;
-    let accent = Rgba {
-        a: 0.96,
-        ..rgb(c.theme.accent)
-    };
     let bg = if active {
         linear_gradient(
             180.,
-            linear_color_stop(tint(accent, 0.34), 0.),
-            linear_color_stop(tint(accent, -0.30), 1.),
+            linear_color_stop(rgb(0x3b2d11), 0.),
+            linear_color_stop(rgb(0x1d1709), 1.),
         )
     } else {
         linear_gradient(
             180.,
-            linear_color_stop(rgba((text << 8) | 0x30), 0.),
-            linear_color_stop(rgba((text << 8) | 0x0e), 1.),
+            linear_color_stop(rgb(0x414145), 0.),
+            linear_color_stop(rgb(0x28282c), 1.),
         )
     };
+    let border = if active { rgb(V_AMBER) } else { rgb(0x151517) };
+    let icon_color = if active { rgb(V_AMBER) } else { rgb(0xcfcfd3) };
     let el = div()
         .id(SharedString::from(id))
         .flex_none()
@@ -1259,21 +1270,19 @@ fn mixer_button(
         .rounded_full()
         .bg(bg)
         .border_1()
-        .border_color(rgba((text << 8) | if active { 0x44 } else { 0x1c }))
+        .border_color(border)
         .shadow(vec![
-            BoxShadow::new(px(0.), unit(size * 0.08), rgba(0x000000b8).into())
-                .blur_radius(unit(size * 0.16)),
-            BoxShadow::new(px(0.), unit(-size * 0.025), rgba(0xffffff26).into())
-                .blur_radius(unit(size * 0.06)),
+            BoxShadow::new(px(0.), unit(size * 0.08), rgba(0x000000c8).into())
+                .blur_radius(unit(size * 0.18)),
+            BoxShadow::new(px(0.), unit(-size * 0.03), rgba(0xffffff1c).into())
+                .blur_radius(unit(size * 0.07)),
         ])
-        .child(icon.el(size * 0.46, if active { rgba(0x111113ff) } else { c.fg() }));
-    if c.interactive {
+        .child(icon.el(size * c.scale * 0.44, icon_color));
+    if c.interactive && enabled {
         el.cursor_pointer()
-            .hover(|d| d.border_color(rgba((text << 8) | 0x55)))
+            .hover(|d| d.border_color(rgb(0x4a4a50)))
             .on_click(move |_, window, _| {
                 f();
-                // Redraw now rather than waiting for the next poll tick, so a tap
-                // is reflected in the same frame.
                 window.refresh();
             })
             .into_any_element()
@@ -1282,13 +1291,70 @@ fn mixer_button(
     }
 }
 
+/// Rounded toolbar button after Viper Mixer's top-bar buttons: a dark gradient
+/// chip with a hairline border, outlined in amber when active.
+fn toolbar_button(
+    c: &Ctx,
+    id: String,
+    icon: Icon,
+    w: f32,
+    h: f32,
+    active: bool,
+    f: impl Fn() + 'static,
+) -> AnyElement {
+    let bg = if active {
+        linear_gradient(
+            180.,
+            linear_color_stop(rgb(0x35290f), 0.),
+            linear_color_stop(rgb(0x1e1809), 1.),
+        )
+    } else {
+        linear_gradient(
+            180.,
+            linear_color_stop(rgb(0x313134), 0.),
+            linear_color_stop(rgb(0x202023), 1.),
+        )
+    };
+    let border = if active { rgb(V_AMBER) } else { rgb(0x3a3a3e) };
+    let icon_color = if active { rgb(V_AMBER) } else { rgb(0xd2d2d6) };
+    let el = div()
+        .id(SharedString::from(id))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .w(c.px(w))
+        .h(c.px(h))
+        .rounded(c.px(8.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .child(icon.el(h * c.scale * 0.42, icon_color));
+    if c.interactive {
+        el.cursor_pointer()
+            .hover(|d| d.border_color(rgb(0x55555c)))
+            .on_click(move |_, window, _| {
+                f();
+                window.refresh();
+            })
+            .into_any_element()
+    } else {
+        el.into_any_element()
+    }
+}
+
+/// Text colour for the mixer's neutral chrome.
+fn vtext(hex: u32) -> Rgba {
+    rgb(hex)
+}
+
 /// Interactive vertical fader track for one channel. Tapping sets the level at
 /// the touch point; dragging with a mouse follows the pointer.
 fn fader_lane(w: &Widget, c: &Ctx, ch: &Channel, n: usize, fraction: f32) -> AnyElement {
     let muted = ch.muted;
     let app = ch.app;
     let dragging = Rc::new(Cell::new(false));
-    if !c.interactive {
+    if !c.interactive || ch.empty {
         return div()
             .relative()
             .flex_1()
@@ -1368,59 +1434,132 @@ fn fader_lane(w: &Widget, c: &Ctx, ch: &Channel, n: usize, fraction: f32) -> Any
         .into_any_element()
 }
 
-/// Channel strip: icon and name, percentage readout, full-height fader and a
-/// centred neumorphic mute button.
+/// Channel strip laid out like a Viper Mixer channel: gradient header with the
+/// name, a round mute button and a small-caps label, a black dB readout band,
+/// the fader area and a black bottom label band.
 fn channel_strip(
     w: &Widget,
     c: &Ctx,
     ch: &Channel,
     n: usize,
     compact: bool,
-    strip_w: f32,
+    tight: bool,
 ) -> AnyElement {
-    let theme = c.theme;
-    let fg = c.fg();
-    let dim = c.dim();
-    let icon_sz = if compact { 22. } else { 28. };
-    let name_text = if ch.name.is_empty() {
+    let name_text = if ch.empty {
+        "Unassigned".to_string()
+    } else if ch.name.is_empty() {
         "App".to_string()
     } else {
         ch.name.clone()
     };
-    let icon_el: AnyElement = match ch.app {
-        None => (if ch.muted {
-            Icon::VolumeMute
-        } else {
-            Icon::Volume
-        })
-        .el(icon_sz, if ch.muted { dim } else { c.accent() })
-        .into_any_element(),
-        Some(_) => match feeds::icon(&ch.icon) {
-            Some(p) => img(p).size(c.px(icon_sz)).into_any_element(),
-            None => Icon::Music
-                .el(icon_sz, if ch.muted { dim } else { fg })
-                .into_any_element(),
-        },
+    let f_name = if tight {
+        14.
+    } else if compact {
+        16.
+    } else {
+        21.
+    };
+    let f_sub = 12.;
+    let f_label = if tight { 10. } else { 11. };
+    let f_db = if tight {
+        16.
+    } else if compact {
+        20.
+    } else {
+        27.
+    };
+    let f_unit = if tight { 11. } else { 13. };
+    let icon_sz = if tight {
+        14.
+    } else if compact {
+        16.
+    } else {
+        20.
+    };
+    let btn = if tight {
+        28.
+    } else if compact {
+        36.
+    } else {
+        48.
+    };
+    let dot = if tight {
+        6.
+    } else if compact {
+        7.
+    } else {
+        9.
+    };
+    let dot_color = if ch.empty {
+        rgb(0x3a3a3e)
+    } else if ch.muted {
+        rgb(0x47474b)
+    } else {
+        rgb(V_AMBER)
+    };
+    let name_color = if ch.muted || ch.empty {
+        vtext(V_DIM)
+    } else {
+        vtext(V_TEXT)
+    };
+    let icon_el: AnyElement = if ch.empty {
+        Icon::Music
+            .el(icon_sz * c.scale, vtext(0x4a4a4f))
+            .into_any_element()
+    } else {
+        match ch.app {
+            None => (if ch.muted {
+                Icon::VolumeMute
+            } else {
+                Icon::Volume
+            })
+            .el(
+                icon_sz * c.scale,
+                if ch.muted {
+                    vtext(V_DIM)
+                } else {
+                    vtext(V_TEXT2)
+                },
+            )
+            .into_any_element(),
+            Some(_) => match feeds::icon(&ch.icon) {
+                Some(p) => img(p).size(c.px(icon_sz)).into_any_element(),
+                None => Icon::Music
+                    .el(
+                        icon_sz * c.scale,
+                        if ch.muted {
+                            vtext(V_DIM)
+                        } else {
+                            vtext(V_TEXT2)
+                        },
+                    )
+                    .into_any_element(),
+            },
+        }
+    };
+    let subtitle_text = if ch.empty {
+        "No app"
+    } else if ch.app.is_none() {
+        "System output"
+    } else {
+        "Application audio"
     };
     let fraction = (ch.volume.min(FADER_MAX as u32) as f32 / FADER_MAX).clamp(0., 1.);
-    let fader = div()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .flex()
-        .child(fader_lane(w, c, ch, n, fraction));
     let state_mute = c.state.clone();
     let app = ch.app;
-    let mute_btn = mixer_button(
+    let mute_btn = power_button(
         c,
         format!("vfmute-{}-{n}", w.id),
-        if ch.muted {
+        if ch.empty {
+            Icon::Music
+        } else if ch.muted {
             Icon::VolumeMute
         } else {
             Icon::Volume
         },
-        if compact { 34. } else { 46. },
-        ch.muted,
+        btn,
+        ch.muted && !ch.empty,
+        !ch.empty,
         move || {
             if let Some(state) = &state_mute {
                 crate::toggle_mute_optimistic(state, app);
@@ -1428,69 +1567,235 @@ fn channel_strip(
             crate::live::toggle_mute(app);
         },
     );
-    let value = div()
-        .text_size(c.px(if compact { 18. } else { 26. }))
-        .font_weight(FontWeight::BOLD)
-        .line_height(relative(1.))
-        .text_color(if ch.muted { dim } else { c.accent() })
-        .child(if ch.muted {
-            "Muted".to_string()
-        } else {
-            format!("{}%", ch.volume.min(FADER_MAX as u32))
-        });
-    let mut strip = div()
-        .w(c.px(strip_w))
-        .h_full()
+    let title_row = div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(c.px(if compact { 5. } else { 7. }))
+        .child(
+            div()
+                .flex_none()
+                .size(c.px(dot))
+                .rounded_full()
+                .bg(dot_color),
+        )
+        .child(icon_el)
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(c.px(f_name))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(name_color)
+                .child(name_text),
+        );
+    let mut header = div()
+        .flex_none()
+        .w_full()
         .flex()
         .flex_col()
         .items_center()
-        .gap(c.px(if compact { 6. } else { 8. }))
-        .px(c.px(if compact { 8. } else { 14. }))
-        .py(c.px(if compact { 8. } else { 10. }))
-        .rounded(c.px(18.))
+        .gap(c.px(if tight {
+            2.
+        } else if compact {
+            3.
+        } else {
+            5.
+        }))
+        .pt(c.px(if tight {
+            3.
+        } else if compact {
+            8.
+        } else {
+            12.
+        }))
+        .pb(c.px(if tight {
+            3.
+        } else if compact {
+            6.
+        } else {
+            10.
+        }))
+        .px(c.px(if compact { 6. } else { 12. }))
         .bg(linear_gradient(
             180.,
-            linear_color_stop(rgba((theme.text << 8) | 0x1e), 0.),
-            linear_color_stop(rgba((theme.text << 8) | 0x08), 1.),
+            linear_color_stop(rgb(V_HEAD_TOP), 0.),
+            linear_color_stop(rgb(V_HEAD_BOT), 1.),
         ))
-        .border_1()
-        .border_color(rgba((theme.text << 8) | 0x14))
-        .shadow(vec![
-            BoxShadow::new(px(0.), c.px(8.), rgba(0x000000aa).into()).blur_radius(c.px(16.)),
-            BoxShadow::new(c.px(-2.), c.px(-2.), rgba(0xffffff12).into()).blur_radius(c.px(8.)),
-        ]);
-    strip = strip.child(
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(c.px(if compact { 5. } else { 8. }))
-            .child(icon_el)
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(c.px(if compact { 15. } else { 19. }))
-                    .text_color(if ch.muted { dim } else { fg })
-                    .child(name_text),
-            ),
-    );
-    strip = strip.child(value).child(fader).child(mute_btn);
-    strip.into_any_element()
+        .child(title_row);
+    if !tight {
+        header = header.child(
+            div()
+                .w_full()
+                .truncate()
+                .text_center()
+                .text_size(c.px(f_sub))
+                .text_color(vtext(V_DIM))
+                .child(subtitle_text),
+        );
+    }
+    header = header.child(mute_btn);
+    if !tight {
+        header = header.child(
+            div()
+                .text_size(c.px(f_label))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if ch.muted && !ch.empty {
+                    vtext(V_AMBER)
+                } else {
+                    vtext(V_DIM)
+                })
+                .child(if ch.empty {
+                    "NO APP"
+                } else if ch.muted {
+                    "MUTED"
+                } else {
+                    "MUTE"
+                }),
+        );
+    }
+    let db_text = if ch.empty {
+        "—".to_string()
+    } else if ch.muted || ch.volume == 0 {
+        "-∞".to_string()
+    } else {
+        let db = 20. * (ch.volume.min(FADER_MAX as u32) as f32 / 100.).log10();
+        format!("{db:.1}")
+    };
+    let band = div()
+        .flex_none()
+        .w_full()
+        .h(c.px(if tight {
+            22.
+        } else if compact {
+            30.
+        } else {
+            42.
+        }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(c.px(4.))
+        .bg(rgb(V_BG))
+        .border_t_1()
+        .border_b_1()
+        .border_color(rgb(V_LINE))
+        .child(
+            div()
+                .line_height(relative(1.))
+                .text_size(c.px(f_db))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if ch.muted {
+                    vtext(V_DIM)
+                } else {
+                    vtext(0xd6d6d8)
+                })
+                .child(db_text),
+        )
+        .child(
+            div()
+                .text_size(c.px(f_unit))
+                .text_color(vtext(V_DIM))
+                .child("dB"),
+        );
+    let fader = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .bg(rgb(V_FADER))
+        .child(fader_lane(w, c, ch, n, fraction));
+    let foot = div()
+        .flex_none()
+        .w_full()
+        .h(c.px(if tight {
+            18.
+        } else if compact {
+            26.
+        } else {
+            36.
+        }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(V_BG))
+        .border_t_1()
+        .border_color(rgb(V_LINE))
+        .child(
+            div()
+                .text_size(c.px(if compact { 11. } else { 13. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(vtext(V_DIM))
+                .child(if ch.empty {
+                    "SLOT"
+                } else if ch.app.is_none() {
+                    "OUTPUT"
+                } else {
+                    "APP"
+                }),
+        );
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .child(header)
+        .child(band)
+        .child(fader)
+        .child(foot)
+        .into_any_element()
 }
 
-/// Volume mixer rendered as vertical faders, with a now-playing header and
-/// play/pause transport.
+/// Volume mixer laid out like Viper Mixer: a dark toolbar with the title, a
+/// status pill and the now-playing transport, above flat channel columns with
+/// dividers, gradient headers, dB bands and the Viper-style faders.
 fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
     let l = c.live;
-    let compact = tile.1 < 520.;
-    let pad = if compact { 12. } else { 16. };
-    let gap = if compact { 8. } else { 10. };
-    let ctl = if compact {
-        34.
+    let compact = tile.1 < 480.;
+    let tight = tile.1 < 380.;
+    let bar_h = if tight {
+        36.
+    } else if compact {
+        50.
     } else {
-        (tile.1 * 0.072).clamp(42., 52.)
+        (tile.1 * 0.108).clamp(60., 80.)
+    };
+    let f_title = if tight {
+        16.
+    } else if compact {
+        20.
+    } else {
+        28.
+    };
+    let f_track = if tight {
+        13.
+    } else if compact {
+        15.
+    } else {
+        23.
+    };
+    let f_artist = if tight {
+        10.
+    } else if compact {
+        11.
+    } else {
+        15.
+    };
+    let art_sz = if tight {
+        24.
+    } else if compact {
+        30.
+    } else {
+        50.
+    };
+    let bh = if tight {
+        24.
+    } else if compact {
+        30.
+    } else {
+        44.
     };
     let (p1, p2, p3) = (l.player.clone(), l.player.clone(), l.player.clone());
     let has_media = !l.title.is_empty();
@@ -1505,11 +1810,12 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         format!("{} — {}", l.artist, l.album)
     };
     let state_play = c.state.clone();
-    let play_btn = mixer_button(
+    let play_btn = toolbar_button(
         c,
         format!("vfplay-{}", w.id),
         if l.playing { Icon::Pause } else { Icon::Play },
-        ctl,
+        bh + if tight { 8. } else { 14. },
+        bh,
         l.playing,
         move || {
             if let Some(state) = &state_play {
@@ -1518,50 +1824,45 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             crate::live::media(p2.clone(), "PlayPause");
         },
     );
-    let prev_btn = mixer_button(
+    let prev_btn = toolbar_button(
         c,
         format!("vfprev-{}", w.id),
         Icon::Prev,
-        ctl * 0.8,
+        bh + if tight { 2. } else { 4. },
+        bh,
         false,
         move || crate::live::media(p1.clone(), "Previous"),
     );
-    let next_btn = mixer_button(
+    let next_btn = toolbar_button(
         c,
         format!("vfnext-{}", w.id),
         Icon::Next,
-        ctl * 0.8,
+        bh + if tight { 2. } else { 4. },
+        bh,
         false,
         move || crate::live::media(p3.clone(), "Next"),
     );
-    // Playback area: album art, now-playing text and transport, grouped on the
-    // right of the header.
     let art = match l.art.clone() {
         Some(p) => div()
             .flex_none()
-            .size(c.px(if compact { 34. } else { 52. }))
-            .rounded(c.px(if compact { 8. } else { 12. }))
+            .size(c.px(art_sz))
+            .rounded(c.px(6.))
             .overflow_hidden()
-            .shadow(vec![
-                BoxShadow::new(px(0.), c.px(3.), rgba(0x000000aa).into()).blur_radius(c.px(8.)),
-            ])
+            .border_1()
+            .border_color(rgb(0x3a3a3e))
             .child(image(p, true))
             .into_any_element(),
         None => div()
             .flex_none()
-            .size(c.px(if compact { 34. } else { 52. }))
-            .rounded(c.px(if compact { 8. } else { 12. }))
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(rgba((c.theme.text << 8) | 0x22), 0.),
-                linear_color_stop(rgba((c.theme.text << 8) | 0x0a), 1.),
-            ))
+            .size(c.px(art_sz))
+            .rounded(c.px(6.))
+            .bg(rgb(0x1e1e21))
             .border_1()
-            .border_color(rgba((c.theme.text << 8) | 0x18))
+            .border_color(rgb(0x3a3a3e))
             .flex()
             .items_center()
             .justify_center()
-            .child(Icon::Music.el(if compact { 18. } else { 24. }, c.dim()))
+            .child(Icon::Music.el(art_sz * c.scale * 0.42, vtext(V_DIM)))
             .into_any_element(),
     };
     let mut info = div()
@@ -1576,28 +1877,67 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .w_full()
                 .truncate()
                 .text_left()
-                .text_size(c.px(if compact { 17. } else { 24. }))
+                .text_size(c.px(f_track))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if has_media { c.fg() } else { c.dim() })
+                .text_color(if has_media {
+                    vtext(V_TEXT)
+                } else {
+                    vtext(V_DIM)
+                })
                 .child(now_title),
         );
-    if !now_artist.is_empty() {
+    if !now_artist.is_empty() && !tight {
         info = info.child(
             div()
                 .w_full()
                 .truncate()
                 .text_left()
-                .text_size(c.px(if compact { 13. } else { 17. }))
-                .text_color(c.dim())
+                .text_size(c.px(f_artist))
+                .text_color(vtext(0x8a8a90))
                 .child(now_artist),
         );
     }
-    let area_w = if compact {
-        (tile.0 * 0.52).clamp(190., 380.)
+    // Status pill, like Viper's accent-outlined PipeWire chip.
+    let (pill_label, pill_color, pill_bg) = if !has_media {
+        ("Idle", 0x8a8a90u32, 0x1b1b1eu32)
+    } else if l.playing {
+        ("Playing", V_GREEN, 0x12261c)
     } else {
-        (tile.0 * 0.5).clamp(320., 760.)
+        ("Paused", 0x8a8a90, 0x1b1b1e)
     };
-    let playback = div()
+    let pill = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(c.px(7.))
+        .h(c.px(bh * 0.72))
+        .px(c.px(if compact { 8. } else { 12. }))
+        .rounded(c.px(7.))
+        .bg(rgb(pill_bg))
+        .border_1()
+        .border_color(rgb(pill_color))
+        .child(
+            div()
+                .flex_none()
+                .size(c.px(if compact { 6. } else { 8. }))
+                .rounded_full()
+                .bg(rgb(pill_color)),
+        )
+        .child(
+            div()
+                .text_size(c.px(if compact { 12. } else { 15. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(pill_color))
+                .child(pill_label),
+        );
+    let area_w = if tight {
+        (tile.0 * 0.5).clamp(150., 300.)
+    } else if compact {
+        (tile.0 * 0.56).clamp(210., 420.)
+    } else {
+        (tile.0 * 0.52).clamp(380., 680.)
+    };
+    let mut playback = div()
         .flex_none()
         .w(c.px(area_w))
         .flex()
@@ -1605,25 +1945,39 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .justify_end()
         .gap(c.px(if compact { 8. } else { 12. }))
         .child(art)
-        .child(info)
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(c.px(if compact { 6. } else { 10. }))
-                .child(prev_btn)
-                .child(play_btn)
-                .child(next_btn),
-        );
-    let header = div()
+        .child(info);
+    if !compact {
+        playback = playback.child(pill);
+    }
+    playback = playback.child(
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(c.px(if compact { 5. } else { 8. }))
+            .child(prev_btn)
+            .child(play_btn)
+            .child(next_btn),
+    );
+    let bar = div()
         .flex_none()
         .w_full()
+        .h(c.px(bar_h))
+        .px(c.px(if compact { 14. } else { 22. }))
         .flex()
         .items_center()
         .gap(c.px(if compact { 8. } else { 12. }))
-        .child(Icon::Faders.el(if compact { 24. } else { 30. }, c.accent()))
-        .child(title(c, "Volume Mixer"))
+        .bg(rgb(V_BG))
+        .border_b_1()
+        .border_color(rgb(V_LINE))
+        .child(Icon::Faders.el(f_title * c.scale * 0.9, rgb(V_AMBER)))
+        .child(
+            div()
+                .text_size(c.px(f_title))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(vtext(V_TEXT))
+                .child("Volume Mixer"),
+        )
         .child(div().flex_1())
         .child(playback);
 
@@ -1633,6 +1987,7 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         icon: String::new(),
         volume: l.volume,
         muted: l.muted,
+        empty: false,
     }];
     for a in &l.apps {
         channels.push(Channel {
@@ -1641,69 +1996,86 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             icon: a.icon.clone(),
             volume: a.volume,
             muted: a.muted,
+            empty: false,
         });
     }
-    let inner_w = tile.0 - 2. * pad;
-    let bank_gap = if compact { 8. } else { 12. };
-    let strip_min = if compact { 170. } else { 172. };
-    let max_strip = if compact { 250. } else { 300. };
-    let fit = (((inner_w + bank_gap) / (strip_min + bank_gap)).floor() as usize).max(1);
+    let min_col = if compact { 150. } else { 190. };
+    let fit = ((tile.0 / min_col).floor() as usize).max(1);
     let shown = channels.len().min(fit);
     let extra = channels.len() - shown;
-    let extra_w = if extra > 0 { 64. + bank_gap } else { 0. };
-    let strip_w = ((inner_w - extra_w - bank_gap * (shown as f32 - 1.)).max(100.) / shown as f32)
-        .min(max_strip);
+    let extra_w = if extra > 0 { 120. } else { 0. };
+    // A Viper Mixer bank keeps a fixed number of evenly sized slots (about
+    // 340 px each at full size). Pad with empty "Unassigned" columns so a
+    // couple of channels do not stretch across the whole Edge.
+    let target_col = if compact { 200. } else { 340. };
+    let slots = if extra > 0 {
+        shown
+    } else {
+        ((tile.0 / target_col).round() as usize).max(shown).max(1)
+    };
+    for _ in shown..slots {
+        channels.push(Channel {
+            app: None,
+            name: String::new(),
+            icon: String::new(),
+            volume: 0,
+            muted: true,
+            empty: true,
+        });
+    }
+    // When channels overflow, only `shown` fit beside the "+N more" column.
+    let visible = if extra > 0 { shown } else { slots };
+    // Channels share the full width evenly, as in Viper Mixer's strip of channels.
     let mut bank = div()
         .flex_1()
         .min_h_0()
         .w_full()
         .flex()
         .items_stretch()
-        .justify_center()
-        .gap(c.px(bank_gap));
-    for (n, ch) in channels.iter().take(shown).enumerate() {
-        bank = bank.child(channel_strip(w, c, ch, n, compact, strip_w));
+        .bg(rgb(V_BG));
+    let mut columns = div().flex_1().min_w_0().h_full().flex().items_stretch();
+    for (n, ch) in channels.iter().take(visible).enumerate() {
+        if n > 0 {
+            columns = columns.child(div().flex_none().w(c.px(1.)).h_full().bg(rgb(V_LINE)));
+        }
+        columns = columns.child(channel_strip(w, c, ch, n, compact, tight));
     }
+    bank = bank.child(columns);
     if extra > 0 {
         bank = bank.child(
             div()
-                .w(c.px(64.))
+                .flex_none()
+                .w(c.px(extra_w))
                 .h_full()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
+                .bg(rgb(V_FADER))
+                .border_l_1()
+                .border_color(rgb(V_LINE))
                 .gap(c.px(2.))
-                .rounded(c.px(18.))
-                .bg(linear_gradient(
-                    180.,
-                    linear_color_stop(rgba((c.theme.text << 8) | 0x16), 0.),
-                    linear_color_stop(rgba((c.theme.text << 8) | 0x06), 1.),
-                ))
-                .border_1()
-                .border_color(rgba((c.theme.text << 8) | 0x10))
                 .child(
                     div()
                         .text_size(c.px(if compact { 18. } else { 24. }))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(c.dim())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(vtext(V_TEXT2))
                         .child(format!("+{extra}")),
                 )
                 .child(
                     div()
                         .text_size(c.px(if compact { 12. } else { 14. }))
-                        .text_color(c.dim())
+                        .text_color(vtext(V_DIM))
                         .child("more"),
                 ),
         );
     }
     div()
         .size_full()
-        .p(c.px(pad))
         .flex()
         .flex_col()
-        .gap(c.px(gap))
-        .child(header)
+        .bg(rgb(V_BG))
+        .child(bar)
         .child(bank)
         .into_any_element()
 }
