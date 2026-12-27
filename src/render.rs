@@ -913,18 +913,30 @@ pub fn fader_percent(top: f32, height: f32, y: f32) -> u32 {
     (fraction * FADER_MAX).round() as u32
 }
 
+/// Reference fader geometry from Viper Mixer: groove height, ribbed cap plus
+/// its dark base, and the LED column and guide line offsets from the groove.
+const FADER_REF: f32 = 259.;
+const FADER_CAP_H: f32 = 51.;
+const FADER_CAP_W: f32 = 22.;
+const FADER_DOTS: usize = 13;
+
+/// Travel (groove height minus the cap) in pixels for a fader lane of `height`.
+fn fader_travel(height: f32) -> f32 {
+    (height - FADER_CAP_H * height / FADER_REF).max(1.)
+}
+
 /// Apply a pointer position on a fader track to its channel's volume.
 fn fader_apply(
     bounds: Bounds<Pixels>,
-    inset: Pixels,
     y: Pixels,
     state: &crate::State,
     app: Option<u32>,
     window: &mut Window,
 ) {
-    let top = f32::from(bounds.origin.y) + f32::from(inset);
-    let height = f32::from(bounds.size.height) - 2. * f32::from(inset);
-    let percent = fader_percent(top, height, f32::from(y));
+    let height = f32::from(bounds.size.height);
+    let cap_h = FADER_CAP_H * height / FADER_REF;
+    let top = f32::from(bounds.origin.y) + cap_h / 2.;
+    let percent = fader_percent(top, fader_travel(height), f32::from(y));
     let unchanged = state.lock().ok().is_some_and(|s| match app {
         None => s.live.volume == percent,
         Some(index) => s
@@ -959,7 +971,7 @@ fn fader_scroll(
         return;
     }
     // Finger up (negative y) raises the volume.
-    let step = -dy / height.max(60.) * FADER_MAX;
+    let step = -dy / fader_travel(height).max(40.) * FADER_MAX;
     let current = {
         let Ok(s) = state.lock() else { return };
         match app {
@@ -977,11 +989,6 @@ fn fader_scroll(
     crate::set_volume_optimistic(state, app, next);
     crate::live::set_volume(app, next);
     window.refresh();
-}
-
-/// Fader cap height in Edge pixels.
-fn fader_cap_height(compact: bool) -> f32 {
-    if compact { 26. } else { 34. }
 }
 
 /// Lighten (positive) or darken (negative) a colour, keeping its alpha.
@@ -1004,201 +1011,204 @@ pub(crate) fn tint(color: Rgba, amount: f32) -> Rgba {
     }
 }
 
-/// Paint one VST-style neumorphic fader: a softly bevelled recessed groove with
-/// an engraved scale, a glowing accent level fill and a raised gradient cap
-/// with a centre line, on top of a drop shadow.
-fn paint_fader(
-    b: Bounds<Pixels>,
-    fraction: f32,
-    muted: bool,
-    theme: Theme,
-    scale: f32,
-    compact: bool,
-    win: &mut Window,
-) {
-    let unit = |v: f32| px(v * scale);
-    let cx = b.center().x;
-    let cap_h = unit(fader_cap_height(compact));
-    let cap_w = unit(if compact { 46. } else { 64. });
-    let track_w = unit(if compact { 14. } else { 22. });
-    let travel = (b.size.height - cap_h).max(px(1.));
-    let track = Bounds::new(
-        point(cx - track_w / 2., b.origin.y + cap_h / 2.),
-        size(track_w, travel),
-    );
-    let text = theme.text;
-    let accent = Rgba {
-        a: 0.96,
-        ..rgb(theme.accent)
-    };
-    let radius = track_w / 2.;
+/// Paint a filled disc centred at (cx, cy) with radius r (all in window px).
+fn disc(cx: f32, cy: f32, r: f32, color: Rgba, win: &mut Window) {
+    if r <= 0.2 {
+        return;
+    }
+    let b = Bounds::new(point(px(cx - r), px(cy - r)), size(px(r * 2.), px(r * 2.)));
+    win.paint_quad(fill(b, color).corner_radii(px(r)));
+}
 
-    // Raised rim below the groove gives the inset a soft lower-right highlight.
-    let bevel = Bounds::new(
-        point(
-            track.origin.x - unit(1.),
-            track.origin.y - unit(1.) + unit(1.4),
-        ),
-        size(track_w + unit(2.), travel + unit(2.)),
-    );
-    win.paint_quad(fill(bevel, rgba((text << 8) | 0x16)).corner_radii(radius + unit(1.)));
+fn paint_rect(x: f32, y: f32, w: f32, h: f32, color: Rgba, win: &mut Window) {
+    if w <= 0. || h <= 0. {
+        return;
+    }
+    win.paint_quad(fill(
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
+        color,
+    ));
+}
 
-    // Recessed groove: dark top fading into the surface, then inset shadows.
-    win.paint_quad(
-        fill(
-            track,
-            linear_gradient(
-                180.,
-                linear_color_stop(rgba(0x000000cc), 0.),
-                linear_color_stop(rgba((text << 8) | 0x10), 1.),
-            ),
-        )
-        .corner_radii(radius),
+/// Paint one channel fader in the style of Viper Mixer: a column of amber LED
+/// dots on the left, a dark recessed groove with a glossy amber fill, a ribbed
+/// metallic cap, and a split guide line on the right.
+fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) {
+    let k = f32::from(b.size.height) / FADER_REF;
+    if k <= 0.01 {
+        return;
+    }
+    let ox = f32::from(b.origin.x);
+    let oy = f32::from(b.origin.y);
+    let h = f32::from(b.size.height);
+    let cx = ox + f32::from(b.size.width) / 2.;
+    let bottom = oy + h;
+
+    let cap_h = FADER_CAP_H * k;
+    let cap_w = FADER_CAP_W * k;
+    let cap_top = oy + (h - cap_h) * (1. - fraction.clamp(0., 1.));
+    let cap_cy = cap_top + cap_h / 2.;
+
+    // 1. Guide line right of the groove, broken near 40% from the top.
+    let gx = cx + 25.5 * k;
+    let gw = 2. * k;
+    let gtop = oy + 4. * k;
+    let gbot = bottom - 3. * k;
+    let gap_c = oy + 0.406 * h;
+    let gap_h = 6. * k;
+    let guide = rgba(0x47474bff);
+    paint_rect(
+        gx - gw / 2.,
+        gtop,
+        gw,
+        (gap_c - gap_h / 2. - gtop).max(0.),
+        guide,
+        win,
     );
-    win.paint_inset_shadows(
-        track,
-        Corners::all(radius),
-        &[
-            BoxShadow::new(unit(0.), unit(3.), rgba(0x000000e0).into())
-                .blur_radius(unit(5.))
-                .inset(),
-            BoxShadow::new(unit(0.), unit(-1.), rgba(0xffffff2e).into())
-                .blur_radius(unit(2.))
-                .inset(),
-        ],
+    paint_rect(
+        gx - gw / 2.,
+        gap_c + gap_h / 2.,
+        gw,
+        (gbot - (gap_c + gap_h / 2.)).max(0.),
+        guide,
+        win,
     );
 
-    // Engraved scale ticks left of the groove: one per 5%, longer at each quarter.
-    for step in 0..=20 {
-        let percent = step as f32 * 5.;
-        let f = percent / FADER_MAX;
-        let y = track.origin.y + travel * (1. - f);
-        let major = step % 5 == 0;
-        let len = unit(if major {
-            if compact { 9. } else { 13. }
-        } else if compact {
-            4.
+    // 2. LED dot column left of the groove: dots at or below the cap light up.
+    let led_x = cx - 27. * k;
+    let first = oy + 3. * k;
+    let last = bottom - 22. * k;
+    for i in 0..FADER_DOTS {
+        let t = i as f32 / (FADER_DOTS - 1) as f32;
+        let dy = first + (last - first) * t;
+        if !muted && dy >= cap_cy {
+            disc(led_x, dy, 6.4 * k, rgba(0xff9a3c1c), win);
+            disc(led_x, dy, 4.4 * k, rgba(0xff9a3c33), win);
+            disc(led_x, dy, 2.6 * k, rgb(0xff9a3c), win);
         } else {
-            6.
-        });
-        let x0 = track.origin.x - unit(2.);
-        let mut dark = PathBuilder::stroke(unit(if major { 1.8 } else { 1.2 }));
-        dark.move_to(point(x0 - len, y));
-        dark.line_to(point(x0, y));
-        if let Ok(path) = dark.build() {
-            win.paint_path(path, rgba(0x000000cc));
-        }
-        let mut light = PathBuilder::stroke(unit(if major { 1.1 } else { 0.7 }));
-        light.move_to(point(x0 - len + unit(0.8), y + unit(1.)));
-        light.line_to(point(x0 + unit(0.4), y + unit(1.)));
-        if let Ok(path) = light.build() {
-            win.paint_path(path, rgba((text << 8) | if major { 0x5c } else { 0x30 }));
+            disc(led_x, dy, 2.5 * k, rgba(0x47474bff), win);
         }
     }
+    // Small black zero marker at the bottom of the scale.
+    disc(led_x, bottom - 3.2 * k, 1.7 * k, rgb(0x0a0a0b), win);
 
-    // Filled part from the cap down to the bottom, with a soft accent glow.
-    let cap_y = track.origin.y + travel * (1. - fraction.clamp(0., 1.));
-    let fill_h = track.origin.y + track.size.height - cap_y;
-    let fill_w = track_w - unit(if compact { 4. } else { 6. });
-    let fill_bounds = Bounds::new(
-        point(track.center().x - fill_w / 2., cap_y),
-        size(fill_w, fill_h),
+    // 3. Recessed groove: light outline ring around a dark interior.
+    let groove_w = 7. * k;
+    let groove = Bounds::new(
+        point(px(cx - groove_w / 2.), px(oy)),
+        size(px(groove_w), px(h)),
     );
-    if fill_h > px(0.5) {
-        let fill_r = px((f32::from(fill_h) / 2.).min(f32::from(fill_w) / 2.).max(0.));
-        let (top, bottom) = if muted {
-            (rgba((text << 8) | 0x5c), rgba((text << 8) | 0x24))
+    win.paint_quad(fill(groove, rgba(0x47474aff)).corner_radii(px(groove_w / 2.)));
+    let inner_w = groove_w - 2. * k;
+    let inner = Bounds::new(
+        point(px(cx - inner_w / 2.), px(oy + 1. * k)),
+        size(px(inner_w), px((h - 2. * k).max(0.))),
+    );
+    win.paint_quad(fill(inner, rgb(0x141415)).corner_radii(px(inner_w / 2.)));
+
+    // 4. Glossy amber level fill from the cap down to the groove's foot.
+    let fill_top = cap_cy;
+    let fill_h = bottom - 2. * k - fill_top;
+    if fill_h > 0.5 {
+        let (edge, mid, core) = if muted {
+            (0x3c3c40ff, 0x5a5a60ff, 0x8a8a90ff)
         } else {
-            (tint(accent, 0.28), tint(accent, -0.22))
+            (0x8a4a12ff, 0xc2661aff, 0xffc27aff)
         };
-        if !muted {
-            win.paint_drop_shadows(
-                fill_bounds,
-                Corners::all(fill_r),
-                &[
-                    BoxShadow::new(px(0.), px(0.), Rgba { a: 0.32, ..accent }.into())
-                        .blur_radius(unit(10.)),
-                ],
+        let layers = [(1.0, edge), (0.66, mid), (0.30, core)];
+        for (w, color) in layers {
+            let lw = inner_w * w;
+            let lb = Bounds::new(
+                point(px(cx - lw / 2.), px(fill_top)),
+                size(px(lw), px(fill_h)),
             );
+            win.paint_quad(fill(lb, rgba(color)).corner_radii(px(lw / 2.)));
         }
-        win.paint_quad(
-            fill(
-                fill_bounds,
-                linear_gradient(
-                    180.,
-                    linear_color_stop(top, 0.),
-                    linear_color_stop(bottom, 1.),
-                ),
-            )
-            .corner_radii(fill_r),
-        );
     }
 
-    // Fader cap: cast shadow, gradient body, top highlight and a centre line.
+    // 5. Ribbed metallic cap with a bright index rib, on a dark base and shadow.
     let cap = Bounds::new(
-        point(cx - cap_w / 2., cap_y - cap_h / 2.),
-        size(cap_w, cap_h),
+        point(px(cx - cap_w / 2.), px(cap_top)),
+        size(px(cap_w), px(cap_h)),
     );
-    let cap_r = unit(if compact { 8. } else { 10. });
     win.paint_drop_shadows(
         cap,
-        Corners::all(cap_r),
+        Corners::all(px(1.5 * k)),
         &[
-            BoxShadow::new(px(0.), unit(5.), rgba(0x000000cc).into()).blur_radius(unit(10.)),
-            BoxShadow::new(px(0.), unit(1.5), rgba(0x000000e0).into()).blur_radius(unit(2.)),
+            BoxShadow::new(px(0.), px(2. * k), rgba(0x000000cc).into()).blur_radius(px(6. * k)),
+            BoxShadow::new(px(0.), px(0.), rgba(0x00000080).into()).blur_radius(px(3. * k)),
         ],
     );
-    let (cap_top, cap_bottom) = if muted {
-        (rgba((text << 8) | 0x58), rgba((text << 8) | 0x22))
-    } else {
-        (tint(accent, 0.42), tint(accent, -0.34))
-    };
+    let ribbed_h = cap_h * 42. / FADER_CAP_H;
+    // Dark base below the ribs.
     win.paint_quad(
         fill(
-            cap,
-            linear_gradient(
-                180.,
-                linear_color_stop(cap_top, 0.),
-                linear_color_stop(cap_bottom, 1.),
+            Bounds::new(
+                point(px(cx - cap_w / 2.), px(cap_top + ribbed_h)),
+                size(px(cap_w), px(cap_h - ribbed_h)),
             ),
+            rgb(0x101011),
         )
-        .corner_radii(cap_r),
+        .corner_radii(px(1.2 * k)),
     );
-    win.paint_inset_shadows(
-        cap,
-        Corners::all(cap_r),
-        &[
-            BoxShadow::new(px(0.), unit(-1.5), rgba(0xffffff55).into())
-                .blur_radius(unit(2.))
-                .inset(),
-            BoxShadow::new(px(0.), unit(2.), rgba(0x00000066).into())
-                .blur_radius(unit(3.))
-                .inset(),
-        ],
-    );
-    // Centre groove line with a thin light edge under it.
-    let half = cap_w * 0.27;
-    let line_h = unit(if compact { 2. } else { 2.6 });
-    let line = Bounds::new(
-        point(cx - half, cap.center().y - line_h / 2.),
-        size(half * 2., line_h),
-    );
-    win.paint_quad(
-        fill(
-            line,
-            if muted {
-                rgba(0x00000080)
-            } else {
-                rgba(0x00000099)
+    // Ribs: light metallic ridges separated by dark grooves; the white rib is
+    // the index line around the middle of the cap.
+    const RIBS: [(f32, u32); 15] = [
+        (6.0, 0x8e8e8e),
+        (2.0, 0x1c1c1c),
+        (2.0, 0x5f5f5f),
+        (2.0, 0x222222),
+        (2.0, 0x7d7d7d),
+        (2.0, 0x2a2a2a),
+        (3.0, 0xdedede),
+        (2.0, 0x2a2a2a),
+        (2.0, 0x646464),
+        (2.0, 0x141414),
+        (3.0, 0x787878),
+        (2.0, 0x2a2a2a),
+        (3.0, 0x868686),
+        (3.0, 0x3a3a3a),
+        (3.0, 0x8e8e8e),
+    ];
+    let sum: f32 = RIBS.iter().map(|(h, _)| h).sum();
+    let mut y = cap_top;
+    let x0 = cx - cap_w / 2.;
+    for (bh, grey) in RIBS {
+        let bh = bh / sum * ribbed_h;
+        let v = (grey & 0xff) as f32 / 255.;
+        paint_rect(
+            x0,
+            y,
+            cap_w,
+            bh,
+            Rgba {
+                r: v,
+                g: v,
+                b: v,
+                a: 1.,
             },
-        )
-        .corner_radii(line_h / 2.),
+            win,
+        );
+        y += bh;
+    }
+    // Top highlight edge and subtle side shading.
+    paint_rect(x0, cap_top, cap_w, 1.0 * k, rgba(0xffffff40), win);
+    paint_rect(
+        x0,
+        cap_top + 1.0 * k,
+        1.2 * k,
+        ribbed_h - 1.0 * k,
+        rgba(0x00000033),
+        win,
     );
-    let edge = Bounds::new(
-        point(cx - half, cap.center().y + line_h / 2.),
-        size(half * 2., unit(0.9)),
+    paint_rect(
+        x0 + cap_w - 1.2 * k,
+        cap_top + 1.0 * k,
+        1.2 * k,
+        ribbed_h - 1.0 * k,
+        rgba(0x00000033),
+        win,
     );
-    win.paint_quad(fill(edge, rgba(0xffffff4a)).corner_radii(unit(0.45)));
 }
 
 /// A mixer channel: the system output or one app's audio stream.
@@ -1274,17 +1284,7 @@ fn mixer_button(
 
 /// Interactive vertical fader track for one channel. Tapping sets the level at
 /// the touch point; dragging with a mouse follows the pointer.
-fn fader_lane(
-    w: &Widget,
-    c: &Ctx,
-    ch: &Channel,
-    n: usize,
-    fraction: f32,
-    inset: Pixels,
-    compact: bool,
-) -> AnyElement {
-    let theme = c.theme;
-    let scale = c.scale;
+fn fader_lane(w: &Widget, c: &Ctx, ch: &Channel, n: usize, fraction: f32) -> AnyElement {
     let muted = ch.muted;
     let app = ch.app;
     let dragging = Rc::new(Cell::new(false));
@@ -1297,7 +1297,7 @@ fn fader_lane(
                 canvas(
                     |_, _, _| (),
                     move |b, _, win, _| {
-                        paint_fader(b, fraction, muted, theme, scale, compact, win);
+                        paint_fader(b, fraction, muted, win);
                     },
                 )
                 .size_full(),
@@ -1327,14 +1327,14 @@ fn fader_lane(
                     prepaint_bounds.set(b);
                 },
                 move |b, _, win, _| {
-                    paint_fader(b, fraction, muted, theme, scale, compact, win);
+                    paint_fader(b, fraction, muted, win);
                     win.on_mouse_event(move |e: &MouseMoveEvent, phase, win, _cx| {
                         if phase == DispatchPhase::Bubble
                             && dragging_move.get()
                             && e.dragging()
                             && let Some(state) = &state_move
                         {
-                            fader_apply(b, inset, e.position.y, state, app, win);
+                            fader_apply(b, e.position.y, state, app, win);
                         }
                     });
                     win.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
@@ -1349,7 +1349,7 @@ fn fader_lane(
         .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, win, _cx| {
             dragging_down.set(true);
             if let Some(state) = &state_down {
-                fader_apply(bounds_down.get(), inset, e.position.y, state, app, win);
+                fader_apply(bounds_down.get(), e.position.y, state, app, win);
             }
         })
         // Vertical touch drags arrive as pans (scroll deltas); wheel input too.
@@ -1402,42 +1402,13 @@ fn channel_strip(
                 .into_any_element(),
         },
     };
-    let cap = fader_cap_height(compact);
-    let inset = c.px(cap / 2.);
     let fraction = (ch.volume.min(FADER_MAX as u32) as f32 / FADER_MAX).clamp(0., 1.);
-    let scale_fs = if compact { 11. } else { 13. };
-    let label_w = if compact { 26. } else { 34. };
-    let label_pad = ((cap - scale_fs) / 2.).max(0.);
-    // Scale labels sit left of the groove; a matching spacer on the right keeps
-    // the groove, the percentage and the mute button on the strip's centre line.
-    let labels = div()
-        .flex_none()
-        .h_full()
-        .w(c.px(label_w))
-        .flex()
-        .flex_col()
-        .justify_between()
-        .items_end()
-        .pt(c.px(label_pad))
-        .pb(c.px(label_pad))
-        .pr(c.px(4.))
-        .text_size(c.px(scale_fs))
-        .line_height(relative(1.))
-        .text_color(dim)
-        .child("100")
-        .child("75")
-        .child("50")
-        .child("25")
-        .child("0");
     let fader = div()
         .flex_1()
         .min_h_0()
         .w_full()
         .flex()
-        .gap(c.px(2.))
-        .child(labels)
-        .child(fader_lane(w, c, ch, n, fraction, inset, compact))
-        .child(div().flex_none().w(c.px(label_w)));
+        .child(fader_lane(w, c, ch, n, fraction));
     let state_mute = c.state.clone();
     let app = ch.app;
     let mute_btn = mixer_button(
