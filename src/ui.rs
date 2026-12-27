@@ -135,10 +135,14 @@ impl Panel {
     fn picture(&self, cx: &mut Context<Self>) -> Div {
         if self.on != Some(true) {
             return card()
-                .child(heading(if self.busy {
+                .child(heading(if self.on == Some(false) {
+                    if self.busy {
+                        "Putting display in standby…"
+                    } else {
+                        "Display in standby"
+                    }
+                } else if self.busy {
                     "Reading display…"
-                } else if self.on == Some(false) {
-                    "Display in standby"
                 } else {
                     "Display unavailable"
                 }))

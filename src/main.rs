@@ -139,6 +139,7 @@ struct Panel {
     seq: u64,
     syncing: bool,
     reading: bool,
+    power_before: Option<Option<bool>>,
     closing: bool,
     thumb: f32,
     icon: std::sync::Arc<Image>,
@@ -207,6 +208,37 @@ impl Panel {
                     .update(cx, |s, cx| {
                         while let Ok(reply) = s.rx.try_recv() {
                             let result = match reply {
+                                Reply::Power(result) => {
+                                    let prev = s.power_before.take();
+                                    s.busy = false;
+                                    s.reading = false;
+                                    match result {
+                                        Ok(on) => {
+                                            s.on = Some(on);
+                                            if on && s.cached_picture.is_none() {
+                                                s.do_action(Action::Read);
+                                            } else {
+                                                s.saved = if on { s.cached_picture } else { None };
+                                                Cached {
+                                                    picture: s.cached_picture,
+                                                    on: Some(on),
+                                                }
+                                                .save();
+                                                s.msg =
+                                                    if on { "Display awake" } else { "In standby" }
+                                                        .into();
+                                            }
+                                        }
+                                        Err(e) => {
+                                            if let Some(prev) = prev {
+                                                s.on = prev;
+                                            }
+                                            s.msg = e;
+                                        }
+                                    }
+                                    cx.notify();
+                                    continue;
+                                }
                                 Reply::Done(result) => result,
                                 Reply::Synced(n, status) => {
                                     if n == s.seq {
@@ -216,25 +248,28 @@ impl Panel {
                                             return;
                                         }
                                         s.closing = false;
-                                        if !s.busy {
-                                            match status {
-                                                Ok(()) => {
-                                                    s.on = Some(true);
-                                                    s.saved = Some(s.draft);
-                                                    s.cached_picture = Some(s.draft);
-                                                    Cached {
-                                                        picture: s.cached_picture,
-                                                        on: Some(true),
-                                                    }
-                                                    .save();
-                                                    s.msg = "Display updated".into()
+                                        match status {
+                                            Ok(()) => {
+                                                s.saved = Some(s.draft);
+                                                s.cached_picture = Some(s.draft);
+                                                Cached {
+                                                    picture: s.cached_picture,
+                                                    on: s.on,
                                                 }
-                                                Err(e) => {
-                                                    s.saved = None;
-                                                    s.msg = e;
+                                                .save();
+                                                if !s.busy {
+                                                    s.on = Some(true);
+                                                    s.msg = "Display updated".into();
+                                                    cx.notify();
                                                 }
                                             }
-                                            cx.notify();
+                                            Err(e) => {
+                                                if !s.busy {
+                                                    s.saved = None;
+                                                    s.msg = e;
+                                                    cx.notify();
+                                                }
+                                            }
                                         }
                                     }
                                     continue;
@@ -357,6 +392,7 @@ impl Panel {
             seq: 0,
             syncing: false,
             reading: false,
+            power_before: None,
             closing: false,
             thumb: 0.,
             icon: std::sync::Arc::new(Image::from_bytes(
@@ -397,9 +433,21 @@ impl Panel {
         } else {
             a
         };
+        if let Action::Power(target) = a
+            && self.on.is_some()
+            && self.on != Some(target)
+        {
+            self.power_before = Some(self.on);
+            self.on = Some(target);
+        }
         self.busy = true;
         self.reading = matches!(a, Action::Read);
-        self.msg = "Contacting display…".into();
+        self.msg = match a {
+            Action::Power(true) => "Waking display…",
+            Action::Power(false) => "Putting display in standby…",
+            _ => "Contacting display…",
+        }
+        .into();
         self.drag = None;
         if self.tx.send(Job::Command(a)).is_err() {
             self.busy = false;

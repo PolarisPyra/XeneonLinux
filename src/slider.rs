@@ -60,6 +60,30 @@ impl Edge {
         // The unverified variant avoids a round trip per pointer event.
         unsafe { check(ddca_set_non_table_vcp_value2(self.0, code, 0, v as u8)) }
     }
+    fn write_vcp(&self, code: u8, v: u16) -> Result<()> {
+        unsafe { check(ddca_set_non_table_vcp_value2(self.0, code, 0, v as u8)) }
+    }
+    fn read_vcp(&self, code: u8) -> Result<u16> {
+        let mut raw = [0; 4];
+        unsafe {
+            check(ddca_get_non_table_vcp_value(self.0, code, &mut raw))?;
+        }
+        Ok(u16::from_be_bytes([raw[2], raw[3]]))
+    }
+    fn switch_power(&self, on: bool) -> Result<()> {
+        self.write_vcp(0xD6, if on { 1 } else { 4 })?;
+        for wait in [0, 60, 100, 150, 200, 300, 400, 600, 800] {
+            if wait > 0 {
+                std::thread::sleep(Duration::from_millis(wait));
+            }
+            if let Ok(v) = self.read_vcp(0xD6)
+                && ((on && v == 1) || (!on && (2..=5).contains(&v)))
+            {
+                return Ok(());
+            }
+        }
+        Err("Power change unconfirmed".into())
+    }
     fn verify(&self, i: usize, v: u16) -> Result<()> {
         let code = u8::from_str_radix(device::CODES[i], 16).unwrap();
         let mut raw = [0; 4]; // DDCA_Non_Table_Vcp_Value: mh, ml, sh, sl
@@ -88,6 +112,7 @@ pub enum Job {
 }
 pub enum Reply {
     Done(Response),
+    Power(Result<bool>),
     Synced(u64, Result<()>),
 }
 
@@ -144,6 +169,11 @@ pub fn worker(rx: Receiver<Job>, tx: Sender<Reply>) {
             let _ = tx.send(Reply::Synced(seq, status));
         }
         if let Some(a) = command {
+            if let Action::Power(on) = a {
+                let result = Edge::open().and_then(|edge| edge.switch_power(on).map(|()| on));
+                let _ = tx.send(Reply::Power(result));
+                continue;
+            }
             let result = super::run(a);
             let warm = matches!(a, Action::Read) && matches!(result, Ok(Some(_)));
             let _ = tx.send(Reply::Done(result));

@@ -60,8 +60,10 @@ pub fn power() -> Result<bool> {
 }
 pub fn switch(on: bool) -> Result<()> {
     ddc(&["--noverify", "setvcp", "D6", if on { "01" } else { "04" }])?;
-    for _ in 0..3 {
-        thread::sleep(Duration::from_secs(1));
+    for wait in [0, 80, 120, 200, 300, 500, 800, 1000] {
+        if wait > 0 {
+            thread::sleep(Duration::from_millis(wait));
+        }
         if power() == Ok(on) {
             return Ok(());
         }

@@ -22,7 +22,7 @@ Use the **Xeneon Edge** application in KDE or run `cargo run --locked`. XeneonLi
 - Save Day, Night and Gaming snapshots in Profiles. Apply or select a saved quick profile to write it immediately. Tray actions use these same slots. Profiles and preferences live in `~/.config/xeneonlinux/settings.json` or `$XDG_CONFIG_HOME/xeneonlinux/settings.json`.
 - Automation is off initially. Save Day and Night before enabling scheduling. The current slot applies on enable and startup, then changes at 07:00 and 21:00 local time. Lock automation requests standby on session lock and wakes on unlock. Keep one main window running, minimized if desired. Closing ends automation.
 - Dashboard shows CPU, memory, NVIDIA utilization and temperature, clock and media controls. Toggle metrics using the buttons below. Right-click the launcher and choose Open Dashboard for a separate monitor window. Move it onto the Edge and choose Fullscreen. The separate dashboard runs no automation.
-- Standby leaves the output in KDE's layout. Use Refresh after changing settings outside the app.
+- Standby and Wake update the button and screen immediately, then confirm the power state through an open DDC handle instead of waiting on separate ddcutil processes. Standby leaves the output in KDE's layout. Use Refresh after changing settings outside the app.
 
 ## Commands and shortcuts
 
