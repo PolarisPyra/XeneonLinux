@@ -1,4 +1,4 @@
-# XeneonLinux
+# XeneonLinux (Xeneon Edge)
 
 A native Rust and Zed GPUI desktop utility for the Corsair XENEON EDGE on Linux. Uses ddcutil with the CRX manufacturer and XENEON EDGE model filter. Intended for a single Edge. No root service, iCUE or firmware modifications.
 
@@ -12,7 +12,7 @@ xeneonlinux
 ```
 
 
-Use the XeneonLinux application in KDE or run `cargo run --locked`. Run `./install.sh` to build the optimized release and install it under `~/.local/bin`. The launcher and hicolor icons go under `$XDG_DATA_HOME` (default `~/.local/share`). With `rsvg-convert` installed, the installer also renders extra icon sizes for KDE. Requires Rust 1.100.1 (pinned), GPUI Linux build dependencies, Vulkan, coreutils, libddcutil 2.2.6+ and ddcutil with user I²C access. Tested on CachyOS Plasma. The tray uses StatusNotifierItem. Session lock detection uses loginctl and XDG_SESSION_ID. GPU metrics use nvidia-smi, media uses busctl and an MPRIS player.
+Use the **Xeneon Edge** application in KDE or run `cargo run --locked`. XeneonLinux is the repository and package name; the installed app appears as Xeneon Edge. Run `./install.sh` to build the optimized release and install it under `~/.local/bin`. The launcher and hicolor icons go under `$XDG_DATA_HOME` (default `~/.local/share`). With `rsvg-convert` installed, the installer also renders extra icon sizes for KDE. Requires Rust 1.100.1 (pinned), GPUI Linux build dependencies, Vulkan, coreutils, libddcutil 2.2.6+ and ddcutil with user I²C access. Tested on CachyOS Plasma. The tray uses StatusNotifierItem. Session lock detection uses loginctl and XDG_SESSION_ID. GPU metrics use nvidia-smi, media uses busctl and an MPRIS player.
 
 ## Controls
 

@@ -216,7 +216,7 @@ impl Panel {
         col().child(list).child(
             card()
                 .child(heading("Automation"))
-                .child(label("Runs while XeneonLinux is open or minimized."))
+                .child(label("Runs while Xeneon Edge is open or minimized."))
                 .child(
                     row()
                         .justify_between()

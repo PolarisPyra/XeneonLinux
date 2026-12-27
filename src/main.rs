@@ -53,7 +53,7 @@ impl ksni::Tray for Tray {
         "xeneonlinux".into()
     }
     fn title(&self) -> String {
-        "XeneonLinux".into()
+        "Xeneon Edge".into()
     }
     fn icon_name(&self) -> String {
         "xeneonlinux".into()
@@ -63,7 +63,7 @@ impl ksni::Tray for Tray {
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         [
-            ("Open XeneonLinux", Action::Show),
+            ("Open Xeneon Edge", Action::Show),
             ("Wake", Action::Power(true)),
             ("Standby", Action::Power(false)),
             ("Day", Action::Profile(0)),
@@ -460,7 +460,7 @@ fn main() {
                 ..Default::default()
             },
             move |w, cx| {
-                w.set_window_title("XeneonLinux");
+                w.set_window_title("Xeneon Edge");
                 let panel = cx.new(|cx| Panel::start(cx, arg == "dashboard"));
                 let weak = panel.downgrade();
                 w.on_window_should_close(cx, move |_, cx| {

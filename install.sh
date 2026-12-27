@@ -21,8 +21,8 @@ mv "$bin.new" "$bin"
 cat > "$desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application
-Name=XeneonLinux
-Comment=Control the Corsair XENEON EDGE
+Name=Xeneon Edge
+Comment=Control the Corsair XENEON EDGE touchscreen
 Exec="$bin"
 Icon=xeneonlinux
 StartupWMClass=xeneonlinux
