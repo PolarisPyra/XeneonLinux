@@ -1284,10 +1284,10 @@ fn power_button(
         .border_1()
         .border_color(border)
         .shadow(vec![
-            BoxShadow::new(px(0.), unit(size * 0.08), rgba(0x000000c8).into())
-                .blur_radius(unit(size * 0.18)),
-            BoxShadow::new(px(0.), unit(-size * 0.03), rgba(0xffffff1c).into())
-                .blur_radius(unit(size * 0.07)),
+            BoxShadow::new(px(0.), unit(size * 0.04), rgba(0x000000a0).into())
+                .blur_radius(unit(size * 0.08)),
+            BoxShadow::new(px(0.), unit(-size * 0.015), rgba(0xffffff14).into())
+                .blur_radius(unit(size * 0.03)),
         ])
         .child(icon.el(size * c.scale * 0.44, icon_color));
     if c.interactive && enabled {
@@ -1602,19 +1602,30 @@ fn channel_strip(
                 .text_color(name_color)
                 .child(name_text),
         );
+    // Gaps are explicit rather than uniform: the subtitle sits tight under the
+    // name, while the mute button and its label get room so the button's
+    // shadow never touches either line of text.
+    let sub_gap = if compact { 1. } else { 2. };
+    let btn_gap = if tight {
+        4.
+    } else if compact {
+        7.
+    } else {
+        11.
+    };
+    let label_gap = if tight {
+        3.
+    } else if compact {
+        6.
+    } else {
+        9.
+    };
     let mut header = div()
         .flex_none()
         .w_full()
         .flex()
         .flex_col()
         .items_center()
-        .gap(c.px(if tight {
-            2.
-        } else if compact {
-            3.
-        } else {
-            5.
-        }))
         .pt(c.px(if tight {
             3.
         } else if compact {
@@ -1639,6 +1650,7 @@ fn channel_strip(
     if !tight {
         header = header.child(
             div()
+                .mt(c.px(sub_gap))
                 .w_full()
                 .truncate()
                 .text_center()
@@ -1647,7 +1659,12 @@ fn channel_strip(
                 .child(subtitle_text),
         );
     }
-    header = header.child(mute_btn);
+    header = header.child(
+        div()
+            .mt(c.px(if tight { 2. } else { btn_gap }))
+            .mb(c.px(label_gap))
+            .child(mute_btn),
+    );
     if !tight {
         header = header.child(
             div()
