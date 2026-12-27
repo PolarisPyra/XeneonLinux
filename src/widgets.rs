@@ -271,7 +271,7 @@ impl Default for Theme {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
-    /// "Show iCUE Widgets": render the widget screen on the Edge.
+    /// "Show iCUE Widgets": render the widget screen on the Edge. On by default.
     pub show: bool,
     pub portrait: bool,
     pub pages: Vec<Page>,
@@ -282,7 +282,7 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            show: false,
+            show: true,
             portrait: false,
             pages: vec![Page::default()],
             theme: Theme::default(),

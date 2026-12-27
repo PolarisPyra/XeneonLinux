@@ -415,6 +415,10 @@ impl Panel {
                         }
                         s.now = Local::now();
                         s.ticks = s.ticks.wrapping_add(1);
+                        // Keep the Edge widget screen running while it is enabled.
+                        if s.ticks % 8 == 0 && s.layout.show && !edge_alive() {
+                            start_edge();
+                        }
                         let locked = s.state.lock().map(|v| v.locked).unwrap_or(false);
                         if !s.busy && !s.syncing && s.drag.is_none() {
                             if s.cfg.lock && locked && s.on == Some(true) && !s.auto_off {

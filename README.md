@@ -50,7 +50,7 @@ Run `cargo test`, `cargo clippy -- -D warnings`, then `cargo build && bash tests
 
 ## Widget screen
 
-Enable **Widgets on Edge** in the toolbar or on the Screen Setup page. XeneonLinux then opens a fullscreen layer-shell surface on the Edge output that follows the layout live. Edits in the window appear on the Edge immediately, and the display process keeps running if you close the control window. Turn it off to stop it. `xeneonlinux widgets on` and `xeneonlinux widgets off` do the same from a terminal.
+The widget screen is on by default: launching XeneonLinux opens a fullscreen layer-shell surface on the Edge output that follows the layout live, and restarts it if it closes. Turn it off with **Widgets on Edge** in the toolbar or on the Screen Setup page. Edits in the window appear on the Edge immediately, and the display process keeps running if you close the control window. Turn it off to stop it. `xeneonlinux widgets on` and `xeneonlinux widgets off` do the same from a terminal.
 
 Screen Setup holds the display mode (landscape or portrait), pages, and **Screens Personalization**: device background image, widget background, accent and text colors, and widget transparency.
 
