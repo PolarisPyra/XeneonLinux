@@ -88,6 +88,11 @@ impl Kind {
             Kind::TwoSensors => "Two sensors side by side as gauges.",
         }
     }
+    /// Whether the widget fills the whole Edge screen with no inset or rounded
+    /// corners, like a full-screen mixer.
+    pub fn full_bleed(self) -> bool {
+        matches!(self, Kind::VolumeFaders)
+    }
     pub fn default_size(self) -> Size {
         match self {
             Kind::Media

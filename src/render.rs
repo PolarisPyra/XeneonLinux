@@ -62,7 +62,7 @@ pub fn screen_size(portrait: bool) -> (f32, f32) {
     if portrait { (EDGE.1, EDGE.0) } else { EDGE }
 }
 /// Absolutely positioned slot container with iCUE's inset.
-pub fn place(slot: usize, size: Size, portrait: bool, scale: f32) -> Div {
+pub fn place(slot: usize, size: Size, portrait: bool, scale: f32, inset: f32) -> Div {
     let (x, y, w, h) = rect(slot, size, portrait);
     div()
         .absolute()
@@ -70,7 +70,7 @@ pub fn place(slot: usize, size: Size, portrait: bool, scale: f32) -> Div {
         .top(relative(y))
         .w(relative(w))
         .h(relative(h))
-        .p(px(GAP * scale))
+        .p(px(inset * scale))
 }
 
 fn fmt_time(c: &Ctx, h24: bool, seconds: bool) -> (String, &'static str) {
@@ -156,9 +156,10 @@ fn image(path: PathBuf, fill: bool) -> Img {
 pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
     let t = &c.theme;
     let alpha = ((100 - t.transparency.min(100) as u32) * 255 / 100).min(255);
+    let radius = if w.kind.full_bleed() { 0. } else { 18. };
     let frame = div()
         .size_full()
-        .rounded(c.px(18.))
+        .rounded(c.px(radius))
         .overflow_hidden()
         .bg(rgba((t.widget << 8) | alpha))
         .text_color(c.fg());
@@ -936,10 +937,10 @@ const V_DIM: u32 = 0x707076;
 const V_AMBER: u32 = 0xf5a524;
 const V_GREEN: u32 = 0x3dd68c;
 
-/// Vertical scale of the fader artwork for a lane `height`; floored so small
-/// widgets still get a chunky, readable fader.
+/// Vertical scale of the fader artwork for a lane `height`. It scales with the
+/// lane so the editor preview and the Edge show the same proportions.
 fn fader_scale(height: f32) -> f32 {
-    (height / FADER_REF).max(0.62)
+    (height / FADER_REF).clamp(0.04, 4.0)
 }
 
 /// Groove geometry for a fader lane: (top offset, groove height, cap height),
@@ -2202,9 +2203,11 @@ pub fn screen(layout: &Layout, page: usize, c: &Ctx) -> Div {
     if let Some(p) = layout.pages.get(page) {
         for w in &p.widgets {
             let (_, _, fw, fh) = rect(w.slot, w.size, layout.portrait);
-            let tile = (fw * sw - 2. * GAP, fh * sh - 2. * GAP);
-            root = root
-                .child(place(w.slot, w.size, layout.portrait, c.scale).child(widget(w, c, tile)));
+            let gap = if w.kind.full_bleed() { 0. } else { GAP };
+            let tile = (fw * sw - 2. * gap, fh * sh - 2. * gap);
+            root = root.child(
+                place(w.slot, w.size, layout.portrait, c.scale, gap).child(widget(w, c, tile)),
+            );
         }
     }
     root
