@@ -1,6 +1,7 @@
 //! Widget rendering shared by the editor preview and the Edge display surface.
 use crate::{
     feeds,
+    icons::{self, Icon},
     live::Live,
     widgets::{Kind, Layout, ROWS, SLOTS, Sensor, Size, Theme, Widget, cells},
 };
@@ -89,13 +90,7 @@ fn fmt_time(c: &Ctx, h24: bool, seconds: bool) -> (String, &'static str) {
     (t, suffix)
 }
 
-fn button(
-    c: &Ctx,
-    id: String,
-    glyph: &'static str,
-    size: f32,
-    f: impl Fn() + 'static,
-) -> AnyElement {
+fn button(c: &Ctx, id: String, icon: Icon, size: f32, f: impl Fn() + 'static) -> AnyElement {
     let el = div()
         .id(SharedString::from(id))
         .flex()
@@ -104,9 +99,7 @@ fn button(
         .size(c.px(size))
         .rounded_full()
         .bg(c.faint())
-        .text_size(c.px(size * 0.45))
-        .text_color(c.fg())
-        .child(glyph);
+        .child(icon.el(size * 0.5, c.fg()));
     if c.interactive {
         el.cursor_pointer()
             .hover(|d| d.bg(rgba(0xffffff33)))
@@ -134,12 +127,7 @@ fn empty(c: &Ctx, kind: Kind, hint: &'static str) -> Div {
         .items_center()
         .justify_center()
         .gap(c.px(10.))
-        .child(
-            div()
-                .text_size(c.px(64.))
-                .text_color(c.accent())
-                .child(kind.glyph()),
-        )
+        .child(icons::kind(kind).el(64. * c.scale, c.accent()))
         .child(
             div()
                 .text_size(c.px(26.))
@@ -689,7 +677,7 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .text_color(c.dim())
         .child(match l.art.clone() {
             Some(p) => image(p, true).into_any_element(),
-            None => div().child("♪").into_any_element(),
+            None => Icon::Music.el(art_size * 0.35, c.dim()).into_any_element(),
         });
     let progress = if l.length > 0. {
         (l.position / l.length).clamp(0., 1.)
@@ -756,21 +744,21 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .child(button(
                     c,
                     format!("prev-{}", w.id),
-                    "⏮",
+                    Icon::Prev,
                     ctl * 0.8,
                     move || crate::live::media(p1.clone(), "Previous"),
                 ))
                 .child(button(
                     c,
                     format!("play-{}", w.id),
-                    if l.playing { "⏸" } else { "▶" },
+                    if l.playing { Icon::Pause } else { Icon::Play },
                     ctl,
                     move || crate::live::media(p2.clone(), "PlayPause"),
                 ))
                 .child(button(
                     c,
                     format!("next-{}", w.id),
-                    "⏭",
+                    Icon::Next,
                     ctl * 0.8,
                     move || crate::live::media(p3.clone(), "Next"),
                 )),
@@ -829,14 +817,13 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         }
         let icon_el = match feeds::icon(&icon) {
             Some(p) => img(p).size(c.px(36.)).into_any_element(),
-            None => div()
-                .size(c.px(36.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(c.px(26.))
-                .child(if app.is_none() { "🔊" } else { "♪" })
-                .into_any_element(),
+            None => (if app.is_none() {
+                Icon::Volume
+            } else {
+                Icon::Music
+            })
+            .el(30., if muted { c.dim() } else { c.fg() })
+            .into_any_element(),
         };
         list = list.child(
             div()
@@ -867,7 +854,11 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .child(button(
                     c,
                     format!("mute-{}-{n}", w.id),
-                    if muted { "🔇" } else { "🔈" },
+                    if muted {
+                        Icon::VolumeMute
+                    } else {
+                        Icon::Volume
+                    },
                     44.,
                     move || crate::live::toggle_mute(app),
                 )),
@@ -935,12 +926,21 @@ fn web(w: &Widget, c: &Ctx) -> AnyElement {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(c.px(36.))
-                        .child(if w.kind == Kind::YouTube {
-                            "▶"
-                        } else {
-                            "↗"
-                        }),
+                        .child(
+                            (if w.kind == Kind::YouTube {
+                                Icon::Play
+                            } else {
+                                Icon::External
+                            })
+                            .el(
+                                40.,
+                                if w.kind == Kind::YouTube {
+                                    rgb(0xffffff)
+                                } else {
+                                    rgb(0x000000)
+                                },
+                            ),
+                        ),
                 )
                 .child(
                     div()

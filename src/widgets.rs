@@ -64,25 +64,6 @@ impl Kind {
             Kind::TwoSensors => "2 Sensors",
         }
     }
-    /// Glyph used for the catalog tile (rendered with the system symbol fonts).
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Kind::ImageVideo => "▣",
-            Kind::Gallery => "⧉",
-            Kind::IFrame => "</>",
-            Kind::LaunchApp => "⊞",
-            Kind::TwitchChat => "☰",
-            Kind::YouTube => "▶",
-            Kind::SensorChart => "◔",
-            Kind::VolumeControl => "♫",
-            Kind::Media => "⏯",
-            Kind::Notifications => "✉",
-            Kind::DigitalClock => "12:00",
-            Kind::FlipClock => "▯▯",
-            Kind::AnalogClock => "◷",
-            Kind::TwoSensors => "◑◐",
-        }
-    }
     pub fn info(self) -> &'static str {
         match self {
             Kind::ImageVideo => "Show an image or animated GIF.",

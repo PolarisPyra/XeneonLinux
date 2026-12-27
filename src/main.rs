@@ -1,5 +1,6 @@
 mod device;
 mod feeds;
+mod icons;
 mod live;
 mod render;
 mod slider;
@@ -713,6 +714,9 @@ struct EdgeApp {
     handle: AnyWindowHandle,
     rotation: Arc<AtomicU8>,
     page_at: Instant,
+    /// Last real pointer press, used to avoid acting twice when the compositor
+    /// already turns a touch into a pointer click.
+    pointer: Arc<Mutex<Option<Instant>>>,
 }
 impl EdgeApp {
     fn new(
@@ -760,6 +764,15 @@ impl EdgeApp {
                     }
                     // Turn Edge touchscreen taps into clicks on this surface.
                     while let Ok(tap) = v.taps.try_recv() {
+                        let recent_pointer = v
+                            .pointer
+                            .lock()
+                            .ok()
+                            .and_then(|t| *t)
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
+                        if recent_pointer {
+                            continue;
+                        }
                         let rot = touch::Rotation::from_code(v.rotation.load(Ordering::Relaxed));
                         let (sx, sy) = rot.map(tap.x, tap.y);
                         let dispatched = v.handle.update(cx, |_, window, cx| {
@@ -831,6 +844,7 @@ impl EdgeApp {
             handle,
             rotation,
             page_at: Instant::now(),
+            pointer: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -851,7 +865,18 @@ impl Render for EdgeApp {
             interactive: true,
             now: Local::now(),
         };
-        render::screen(&layout, page, &c)
+        let pointer = self.pointer.clone();
+        div()
+            .size_full()
+            .on_mouse_down(
+                MouseButton::Left,
+                _cx.listener(move |_, _, _, _| {
+                    if let Ok(mut t) = pointer.lock() {
+                        *t = Some(Instant::now());
+                    }
+                }),
+            )
+            .child(render::screen(&layout, page, &c))
     }
 }
 

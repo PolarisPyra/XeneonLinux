@@ -283,7 +283,9 @@ struct Event {
     value: i32,
 }
 
-#[derive(Clone, Copy, Default)]
+const UNKNOWN: i32 = i32::MIN;
+
+#[derive(Clone, Copy)]
 struct Finger {
     active: bool,
     down: Option<Instant>,
@@ -294,6 +296,20 @@ struct Finger {
     /// Whether the starting coordinate on that axis has been recorded.
     sx: bool,
     sy: bool,
+}
+impl Default for Finger {
+    fn default() -> Self {
+        Self {
+            active: false,
+            down: None,
+            x: UNKNOWN,
+            y: UNKNOWN,
+            start_x: 0,
+            start_y: 0,
+            sx: false,
+            sy: false,
+        }
+    }
 }
 
 /// Decodes evdev multitouch reports into single-finger taps.
@@ -334,12 +350,17 @@ impl Detector {
             return;
         }
         let last = self.fingers[slot];
+        // Some panels report positions before the tracking id in the same frame,
+        // so a coordinate that already arrived belongs to this new touch.
         self.fingers[slot] = Finger {
             active: true,
             down: Some(now),
             x: last.x,
             y: last.y,
-            ..Default::default()
+            start_x: last.x,
+            start_y: last.y,
+            sx: last.x != UNKNOWN,
+            sy: last.y != UNKNOWN,
         };
         if self.primary.is_none() {
             self.primary = Some(slot);
@@ -374,12 +395,15 @@ impl Detector {
             .filter(|(i, other)| *i != slot && other.active)
             .count();
         self.fingers[slot].active = false;
+        // Drop the old coordinates so they cannot be mistaken for the next touch.
+        self.fingers[slot].x = UNKNOWN;
+        self.fingers[slot].y = UNKNOWN;
         let was_primary = self.primary == Some(slot);
         if was_primary {
             self.primary = None;
         }
         // Multi-finger touches are gestures, not widget clicks.
-        if !was_primary || others > 0 || !f.sx || !f.sy {
+        if !was_primary || others > 0 || !f.sx || !f.sy || f.x == UNKNOWN || f.y == UNKNOWN {
             return None;
         }
         let held = now.saturating_duration_since(f.down.unwrap_or(now));
@@ -728,6 +752,28 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn coordinates_before_tracking_id() {
+        let mut d = Detector::new(&device());
+        let t = Instant::now();
+        let mut tap = None;
+        for e in [
+            ev(EV_ABS, ABS_MT_SLOT, 0),
+            ev(EV_ABS, ABS_MT_POSITION_X, 2000),
+            ev(EV_ABS, ABS_MT_POSITION_Y, 600),
+            ev(EV_ABS, ABS_MT_TRACKING_ID, 7),
+        ] {
+            tap = tap.or(d.feed(e, t));
+        }
+        tap = tap.or(d.feed(
+            ev(EV_ABS, ABS_MT_TRACKING_ID, -1),
+            t + Duration::from_millis(60),
+        ));
+        let tap = tap.expect("tap should be recognised");
+        assert!((tap.x - 2000. / 2559.).abs() < 0.01);
+        assert!((tap.y - 600. / 719.).abs() < 0.01);
     }
 
     #[test]

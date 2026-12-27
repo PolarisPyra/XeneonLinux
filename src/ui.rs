@@ -40,9 +40,7 @@ fn glyph_tile(kind: Kind, big: bool) -> Div {
         .rounded(px(6.))
         .bg(rgb(SIDEBAR))
         .size(px(if big { 46. } else { 38. }))
-        .text_color(rgb(YELLOW))
-        .text_size(px(if big { 24. } else { 20. }))
-        .child(kind.glyph())
+        .child(icons::kind(kind).el(if big { 26. } else { 20. }, rgb(YELLOW)))
 }
 fn btn(
     id: impl Into<ElementId>,
