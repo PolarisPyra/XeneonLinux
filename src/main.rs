@@ -4,7 +4,6 @@ mod icons;
 mod live;
 mod render;
 mod slider;
-mod touch;
 mod ui;
 mod widgets;
 
@@ -22,11 +21,7 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     rc::Rc,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU8, Ordering},
-        mpsc::*,
-    },
+    sync::{Arc, Mutex, mpsc::*},
     thread,
     time::{Duration, Instant},
 };
@@ -154,14 +149,9 @@ fn run(a: Action) -> Response {
 struct Shared {
     live: Arc<Live>,
     locked: bool,
-    /// Bumped whenever `live`, `locked` or the touch diagnostics change, so the
-    /// UI only redraws when there is something new to show.
+    /// Bumped whenever `live` or `locked` changes, so the UI only redraws when
+    /// there is something new to show.
     version: u64,
-    /// Cached result of `touch::diagnose()`; probing input devices is slow and
-    /// must never run on the UI thread.
-    touch_status: String,
-    touch_found: bool,
-    check_touch: bool,
 }
 type State = Arc<Mutex<Shared>>;
 
@@ -184,32 +174,6 @@ fn sampler(state: State) {
     });
 }
 
-/// Watches for the Edge touchscreen in the background and caches the result.
-fn touch_monitor(state: State) {
-    thread::spawn(move || {
-        let mut last = Instant::now() - Duration::from_secs(60);
-        loop {
-            let requested = state
-                .lock()
-                .map(|mut s| std::mem::take(&mut s.check_touch))
-                .unwrap_or(false);
-            if requested || last.elapsed() >= Duration::from_secs(5) {
-                last = Instant::now();
-                let found = touch::discover().is_some();
-                let status = touch::diagnose();
-                if let Ok(mut s) = state.lock()
-                    && (s.touch_status != status || s.touch_found != found)
-                {
-                    s.touch_status = status;
-                    s.touch_found = found;
-                    s.version = s.version.wrapping_add(1);
-                }
-            }
-            thread::sleep(Duration::from_millis(250));
-        }
-    });
-}
-
 /// PID of the running Edge widget display process, if any.
 fn edge_pid() -> Option<u32> {
     let pid: u32 = fs::read_to_string(live::cache_dir().join("edge.pid"))
@@ -224,11 +188,59 @@ fn edge_pid() -> Option<u32> {
 fn edge_alive() -> bool {
     edge_pid().is_some()
 }
+/// Environment the Edge display needs when it is started through the user
+/// systemd manager instead of inheriting this process's environment.
+const EDGE_ENV: [&str; 14] = [
+    "WAYLAND_DISPLAY",
+    "DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_DATA_HOME",
+    "HOME",
+    "PATH",
+    "XAUTHORITY",
+    "KDE_FULL_SESSION",
+    "XDG_ACTIVATION_TOKEN",
+];
+
 fn start_edge() {
     if edge_alive() {
         return;
     }
-    if let Ok(exe) = std::env::current_exe() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    // The widget display outlives the control window, so it must not stay in
+    // this process's systemd unit. Desktop launchers run the app in a transient
+    // unit named after the desktop file; a long-lived child would keep that unit
+    // active and make the launcher refuse to start the app again.
+    let mut detached = false;
+    if Command::new("systemd-run").arg("--version").output().is_ok() {
+        let mut cmd = Command::new("systemd-run");
+        cmd.args([
+            "--user",
+            "--collect",
+            "--quiet",
+            "--unit=xeneonlinux-edge.service",
+        ]);
+        for key in EDGE_ENV {
+            if let Ok(v) = std::env::var(key)
+                && !v.is_empty()
+            {
+                cmd.arg(format!("--setenv={key}={v}"));
+            }
+        }
+        cmd.arg(&exe).arg("edge");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        detached = cmd.status().map(|s| s.success()).unwrap_or(false);
+    }
+    if !detached {
         let _ = Command::new(exe)
             .arg("edge")
             .stdin(Stdio::null())
@@ -241,6 +253,41 @@ fn stop_edge() {
     if let Some(pid) = edge_pid() {
         let _ = Command::new("kill").arg(pid.to_string()).status();
     }
+}
+
+/// Set by SIGUSR1 when a second launch asks the open window to come forward.
+static SHOW_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_show_signal(_: libc::c_int) {
+    SHOW_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn main_pid_path() -> PathBuf {
+    live::cache_dir().join("main.pid")
+}
+
+/// PID of a running control window process, if any. The widget display process
+/// runs the same binary with the `edge` argument and is not a control window.
+fn running_window_pid() -> Option<u32> {
+    let pid: u32 = fs::read_to_string(main_pid_path()).ok()?.trim().parse().ok()?;
+    if pid == std::process::id() {
+        return None;
+    }
+    let cmd = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let cmd = String::from_utf8_lossy(&cmd);
+    let mut args = cmd.split('\0').filter(|a| !a.is_empty());
+    args.next()?;
+    (args.next() != Some("edge")).then_some(pid)
+}
+
+/// Ask an already running window to show itself. Returns true when the running
+/// process was signalled and this launch can exit.
+fn forward_to_running() -> bool {
+    let Some(pid) = running_window_pid() else {
+        return false;
+    };
+    // SAFETY: plain kill(2) with a signal handled by our own process.
+    (unsafe { libc::kill(pid as i32, libc::SIGUSR1) }) == 0
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -261,8 +308,6 @@ struct Panel {
     cfg: Config,
     layout: Layout,
     state: State,
-    touch_found: bool,
-    touch_status: String,
     seen_version: u64,
     last_minute: u32,
     last_second: u32,
@@ -318,7 +363,6 @@ impl Panel {
         let (pick_tx, pick_rx) = channel();
         let state: State = Arc::new(Mutex::new(Shared::default()));
         sampler(state.clone());
-        touch_monitor(state.clone());
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -437,6 +481,10 @@ impl Panel {
                             }
                             need = true;
                         }
+                        if SHOW_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                            s.show = true;
+                            need = true;
+                        }
                         if !s.busy
                             && let Ok(a) = s.actions.try_recv()
                         {
@@ -478,15 +526,13 @@ impl Panel {
                         if s.ticks % 10 == 0 && s.layout.show && !edge_alive() {
                             start_edge();
                         }
-                        let (version, locked, touch_status, touch_found) = s
+                        let (version, locked) = s
                             .state
                             .lock()
-                            .map(|v| (v.version, v.locked, v.touch_status.clone(), v.touch_found))
-                            .unwrap_or((0, false, String::new(), false));
+                            .map(|v| (v.version, v.locked))
+                            .unwrap_or((0, false));
                         if version != s.seen_version {
                             s.seen_version = version;
-                            s.touch_status = touch_status;
-                            s.touch_found = touch_found;
                             need = true;
                         }
                         let now = Local::now();
@@ -543,8 +589,6 @@ impl Panel {
             cfg,
             layout,
             state,
-            touch_found: false,
-            touch_status: String::new(),
             seen_version: 0,
             last_minute: 0,
             last_second: 0,
@@ -880,32 +924,10 @@ struct EdgeApp {
     seen_version: u64,
     last_minute: u32,
     last_second: u32,
-    taps: Receiver<touch::Tap>,
-    handle: AnyWindowHandle,
-    rotation: Arc<AtomicU8>,
     page_at: Instant,
-    /// Last real pointer press, used to avoid acting twice when the compositor
-    /// already turns a touch into a pointer click.
-    pointer: Arc<Mutex<Option<Instant>>>,
 }
 impl EdgeApp {
-    fn new(
-        cx: &mut Context<Self>,
-        state: State,
-        layout: Arc<Mutex<Layout>>,
-        handle: AnyWindowHandle,
-    ) -> Self {
-        let taps = touch::watch();
-        let rotation = Arc::new(AtomicU8::new(touch::Rotation::None.code()));
-        {
-            let rotation = rotation.clone();
-            thread::spawn(move || {
-                loop {
-                    rotation.store(touch::edge_rotation().code(), Ordering::Relaxed);
-                    thread::sleep(Duration::from_secs(5));
-                }
-            });
-        }
+    fn new(cx: &mut Context<Self>, state: State, layout: Arc<Mutex<Layout>>) -> Self {
         let mut cfg_mtime: Option<std::time::SystemTime> = None;
         let mut cfg_checked = Instant::now() - Duration::from_secs(5);
         cx.spawn(async move |this, cx| {
@@ -967,64 +989,6 @@ impl EdgeApp {
                         }
                     }
                     let _ = live;
-                    // Turn Edge touchscreen taps into clicks on this surface.
-                    while let Ok(tap) = v.taps.try_recv() {
-                        let recent_pointer = v
-                            .pointer
-                            .lock()
-                            .ok()
-                            .and_then(|t| *t)
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(300));
-                        if recent_pointer {
-                            continue;
-                        }
-                        let rot = touch::Rotation::from_code(v.rotation.load(Ordering::Relaxed));
-                        let (sx, sy) = rot.map(tap.x, tap.y);
-                        let dispatched = v.handle.update(cx, |_, window, cx| {
-                            let size = window.viewport_size();
-                            let pos = point(
-                                px(sx * f32::from(size.width)),
-                                px(sy * f32::from(size.height)),
-                            );
-                            let modifiers = Modifiers::default();
-                            let moved = MouseMoveEvent {
-                                position: pos,
-                                pressed_button: None,
-                                modifiers,
-                            };
-                            window.dispatch_event(PlatformInput::MouseMove(moved), cx);
-                            window.dispatch_event(
-                                PlatformInput::MouseDown(MouseDownEvent {
-                                    button: MouseButton::Left,
-                                    position: pos,
-                                    modifiers,
-                                    click_count: 1,
-                                    first_mouse: false,
-                                }),
-                                cx,
-                            );
-                            window.dispatch_event(
-                                PlatformInput::MouseUp(MouseUpEvent {
-                                    button: MouseButton::Left,
-                                    position: pos,
-                                    modifiers,
-                                    click_count: 1,
-                                }),
-                                cx,
-                            );
-                            window.dispatch_event(
-                                PlatformInput::MouseMove(MouseMoveEvent {
-                                    position: pos,
-                                    pressed_button: None,
-                                    modifiers,
-                                }),
-                                cx,
-                            );
-                        });
-                        if dispatched.is_ok() {
-                            refresh = true;
-                        }
-                    }
                     if refresh {
                         cx.notify();
                     }
@@ -1043,11 +1007,7 @@ impl EdgeApp {
             seen_version: 0,
             last_minute: 0,
             last_second: 0,
-            taps,
-            handle,
-            rotation,
             page_at: Instant::now(),
-            pointer: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -1088,17 +1048,8 @@ impl Render for EdgeApp {
             interactive: true,
             now: Local::now(),
         };
-        let pointer = self.pointer.clone();
         div()
             .size_full()
-            .on_mouse_down(
-                MouseButton::Left,
-                _cx.listener(move |_, _, _, _| {
-                    if let Ok(mut t) = pointer.lock() {
-                        *t = Some(Instant::now());
-                    }
-                }),
-            )
             .child(render::screen(&layout, page, &c))
     }
 }
@@ -1131,8 +1082,7 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
     };
     let task = cx.open_window(opts, move |w, cx| {
         w.set_window_title("Xeneon Edge Display");
-        let handle = w.window_handle();
-        cx.new(move |cx| EdgeApp::new(cx, s1, l1, handle))
+        cx.new(move |cx| EdgeApp::new(cx, s1, l1))
     });
     cx.spawn(async move |cx| {
         if let Err(e) = task.await {
@@ -1147,8 +1097,7 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
             cx.update(|cx| {
                 cx.open_window(opts, move |w, cx| {
                     w.set_window_title("Xeneon Edge Display");
-                    let handle = w.window_handle();
-                    cx.new(move |cx| EdgeApp::new(cx, state, layout, handle))
+                    cx.new(move |cx| EdgeApp::new(cx, state, layout))
                 })
                 .detach_and_log_err(cx);
             });
@@ -1213,14 +1162,6 @@ fn main() {
             127
         }));
     }
-    if arg == "touch" {
-        println!("{}", touch::diagnose());
-        println!("Output rotation: {:?}", touch::edge_rotation());
-        if touch::discover().is_none() {
-            std::process::exit(1);
-        }
-        return;
-    }
     if arg == "widgets" {
         let mut cfg = Config::load();
         let on = match std::env::args().nth(2).as_deref() {
@@ -1257,7 +1198,7 @@ fn main() {
             }
             _ => {
                 println!(
-                    "xeneonlinux [status|on|off|toggle|reset|touch|widgets on|off|day|night|gaming|game COMMAND]"
+                    "xeneonlinux [status|on|off|toggle|reset|widgets on|off|day|night|gaming|game COMMAND]"
                 );
                 return;
             }
@@ -1279,6 +1220,18 @@ fn main() {
         }
         return;
     }
+    if forward_to_running() {
+        return;
+    }
+    // SAFETY: installing a handler that only flips an atomic flag.
+    unsafe {
+        libc::signal(libc::SIGUSR1, on_show_signal as *const () as libc::sighandler_t);
+    }
+    let pidfile = main_pid_path();
+    if let Some(dir) = pidfile.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let _ = fs::write(&pidfile, std::process::id().to_string());
     gpui_platform::application().run(move |cx| {
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -1321,4 +1274,5 @@ fn main() {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+    let _ = fs::remove_file(&pidfile);
 }

@@ -1119,26 +1119,6 @@ impl Panel {
                     })),
             );
 
-        let touch_msg = if self.touch_found {
-            "Taps on the widget screen act as clicks, using the output rotation from KDE."
-        } else {
-            "While the touchscreen is missing from Linux, taps on the Edge cannot be read."
-        };
-        let touch = card()
-            .child(heading("Touchscreen"))
-            .child(div().text_color(rgb(TEXT)).child(self.touch_status.clone()))
-            .child(label(touch_msg))
-            .child(
-                row()
-                    .gap_2()
-                    .child(btn("touch-rescan", "Check again", false, cx, |s, _| {
-                        if let Ok(mut state) = s.state.lock() {
-                            state.check_touch = true;
-                        }
-                        s.msg = "Checking for the touchscreen…".into();
-                    })),
-            );
-
         colx()
             .gap_4()
             .child(
@@ -1150,7 +1130,6 @@ impl Panel {
                     .child(mode),
             )
             .child(show)
-            .child(touch)
             .child(card().child(pages))
             .child(personalization)
     }
