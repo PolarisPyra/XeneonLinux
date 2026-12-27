@@ -913,12 +913,12 @@ pub fn fader_percent(top: f32, height: f32, y: f32) -> u32 {
     (fraction * FADER_MAX).round() as u32
 }
 
-/// Reference fader geometry measured from Viper Mixer at its native size: the
-/// fader lane is 351 px tall, the groove sits inset with room above and below,
-/// the ribbed cap is 47 x 21 px, and 13 LED dots run down the left.
+/// Reference fader geometry measured from Viper Mixer: the fader lane is 351 px
+/// tall with a groove occupying most of it, a 47 x 21 px ribbed cap that stays
+/// inside the groove, and 13 LED dots down the left. The groove is centred in
+/// the lane so the artwork has even padding above and below at every level.
 const FADER_REF: f32 = 351.;
-const FADER_TOP_GAP: f32 = 34.;
-const FADER_GROOVE_H: f32 = 258.;
+const FADER_GROOVE_FRACTION: f32 = 0.78;
 const FADER_CAP_H: f32 = 47.;
 const FADER_CAP_W: f32 = 21.;
 const FADER_DOTS: usize = 13;
@@ -942,14 +942,27 @@ fn fader_scale(height: f32) -> f32 {
     (height / FADER_REF).max(0.62)
 }
 
+/// Groove geometry for a fader lane: (top offset, groove height, cap height),
+/// all in pixels. The groove is centred in the lane and the cap travels inside
+/// it, so the artwork leaves equal padding above and below.
+fn fader_geometry(height: f32) -> (f32, f32, f32) {
+    let k = fader_scale(height);
+    let cap_h = FADER_CAP_H * k;
+    let groove_h = (height * FADER_GROOVE_FRACTION).clamp(cap_h + 8. * k, height);
+    let groove_top = (height - groove_h) / 2.;
+    (groove_top, groove_h, cap_h)
+}
+
 /// Distance from the lane top to the cap's centre at maximum volume.
 fn fader_top_offset(height: f32) -> f32 {
-    (FADER_TOP_GAP + 4.5) * fader_scale(height)
+    let (groove_top, _, cap_h) = fader_geometry(height);
+    groove_top + cap_h / 2.
 }
 
 /// Distance the cap centre travels from zero to maximum volume.
 fn fader_travel(height: f32) -> f32 {
-    (FADER_GROOVE_H - 9.) * fader_scale(height)
+    let (_, groove_h, cap_h) = fader_geometry(height);
+    (groove_h - cap_h).max(1.)
 }
 
 /// Apply a pointer position on a fader track to its channel's volume.
@@ -1049,21 +1062,19 @@ fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) 
     let oy = f32::from(b.origin.y);
     let cx = ox + f32::from(b.size.width) / 2.;
 
-    let groove_top = oy + FADER_TOP_GAP * k;
-    let groove_h = FADER_GROOVE_H * k;
+    let (groove_top_offset, groove_h, cap_h) = fader_geometry(h);
+    let groove_top = oy + groove_top_offset;
     let groove_bottom = groove_top + groove_h;
-    let cap_h = FADER_CAP_H * k;
     let cap_w = FADER_CAP_W * k;
-    // Cap centre travels from just under the groove top to just above its foot,
-    // so the cap overhangs the groove slightly at both ends as it does in Viper.
-    let cap_cy = groove_top + 4.5 * k + fader_travel(h) * (1. - fraction.clamp(0., 1.));
+    // The cap stays inside the groove, flush with its top at full volume.
+    let cap_cy = groove_top + cap_h / 2. + fader_travel(h) * (1. - fraction.clamp(0., 1.));
     let cap_top = cap_cy - cap_h / 2.;
 
     // 1. Guide line right of the groove, broken a little past halfway down.
     let gx = cx + 25.5 * k;
     let gw = 2. * k;
-    let gtop = groove_top + 4. * k;
-    let gbot = groove_bottom - 3. * k;
+    let gtop = groove_top;
+    let gbot = groove_bottom;
     let gap_c = groove_top + 0.548 * groove_h;
     let gap_h = 6. * k;
     let guide = rgba(0x47474bff);
@@ -1087,8 +1098,8 @@ fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) 
     // 2. LED dot column left of the groove, from the cap's maximum position to
     // near the groove's foot; a dot lights once the cap reaches it.
     let led_x = cx - 27. * k;
-    let first = groove_top + 4.5 * k;
-    let last = groove_bottom - 21. * k;
+    let first = groove_top + cap_h / 2.;
+    let last = groove_bottom - cap_h / 2.;
     for i in 0..FADER_DOTS {
         let t = i as f32 / (FADER_DOTS - 1) as f32;
         let dy = first + (last - first) * t;
@@ -1100,8 +1111,8 @@ fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) 
             disc(led_x, dy, 2.5 * k, rgba(0x47474bff), win);
         }
     }
-    // Small black zero marker below the lowest LED.
-    disc(led_x, last + 11. * k, 1.8 * k, rgb(0x0a0a0b), win);
+    // Small black zero marker at the groove's foot, like Viper's.
+    disc(led_x, groove_bottom - 2.5 * k, 1.8 * k, rgb(0x0a0a0b), win);
 
     // 3. Recessed groove: light outline ring around a dark interior.
     let groove_w = 7. * k;
