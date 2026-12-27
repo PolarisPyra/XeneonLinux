@@ -1,6 +1,6 @@
 # XeneonLinux (Xeneon Edge)
 
-A native Rust and Zed GPUI desktop utility for the Corsair XENEON EDGE on Linux. Uses ddcutil with the CRX manufacturer and XENEON EDGE model filter. Intended for a single Edge. No root service, iCUE or firmware modifications.
+A native Rust and Zed GPUI desktop utility for the Corsair XENEON EDGE on Linux, laid out like Corsair's iCUE device pane for the Edge's Dashboard LCD. It pairs DDC/CI display controls with a customizable widget screen drawn straight onto the Edge. Uses ddcutil with the CRX manufacturer and XENEON EDGE model filter. Intended for a single Edge. No root service, iCUE or firmware modifications.
 
 ## Install
 
@@ -21,7 +21,7 @@ Use the **Xeneon Edge** application in KDE or run `cargo run --locked`. XeneonLi
 - Drag a slider or use + and − to adjust the Edge immediately. The thumb follows the pointer continuously. Hardware writes use the latest value per slider, then check the final readings after a short pause. Presets apply immediately. Choose Custom to adjust RGB. Refresh after a DDC error to check the actual values. Saving is only needed for reusable profiles.
 - Save Day, Night and Gaming snapshots in Profiles. Apply or select a saved quick profile to write it immediately. Tray actions use these same slots. Profiles and preferences live in `~/.config/xeneonlinux/settings.json` or `$XDG_CONFIG_HOME/xeneonlinux/settings.json`.
 - Automation is off initially. Save Day and Night before enabling scheduling. The current slot applies on enable and startup, then changes at 07:00 and 21:00 local time. Lock automation requests standby on session lock and wakes on unlock. Keep one main window running, minimized if desired. Closing ends automation.
-- Dashboard shows CPU, memory, NVIDIA utilization and temperature, clock and media controls. Toggle metrics using the buttons below. Right-click the launcher and choose Open Dashboard for a separate monitor window. Move it onto the Edge and choose Fullscreen. The separate dashboard runs no automation.
+- Widgets is the main workspace. Pages hold widgets on the Edge's real 3×2 grid (2560×720 landscape or 720×2560 portrait). Pick a widget in Create Widget, then click a highlighted slot to place it. Select a widget to edit it, change its size between S, M, L and XL, or delete it. Pages page across the Edge automatically every 15 seconds.
 - Standby and Wake update the button and screen immediately, then confirm the power state through an open DDC handle instead of waiting on separate ddcutil processes. Standby leaves the output in KDE's layout. Use Refresh after changing settings outside the app.
 
 ## Commands and shortcuts
@@ -37,7 +37,8 @@ xeneonlinux on
 xeneonlinux day
 xeneonlinux night
 xeneonlinux gaming
-xeneonlinux dashboard
+xeneonlinux widgets on
+xeneonlinux widgets off
 ```
 
 For per-game standby, use `xeneonlinux game COMMAND [ARGS...]`. For Steam launch options use `xeneonlinux game %command%` if Steam can find the binary on its PATH, or use the full path to the binary. The wrapper waits for the launched process and restores power if the display was on initially. If the wrapper is forcibly killed, use `xeneonlinux on`.
@@ -45,5 +46,30 @@ For per-game standby, use `xeneonlinux game COMMAND [ARGS...]`. For Steam launch
 ## Verification
 
 Run `cargo test`, `cargo clippy -- -D warnings`, then `cargo build && bash tests/monitor.sh`. The shell test shadows ddcutil with a Python simulator and redirects configuration to a temporary directory. Real hardware can be checked read-only with `xeneonlinux status`.
+
+## Widget screen
+
+Enable **Widgets on Edge** in the toolbar or on the Screen Setup page. XeneonLinux then opens a fullscreen layer-shell surface on the Edge output that follows the layout live. Edits in the window appear on the Edge immediately, and the display process keeps running if you close the control window. Turn it off to stop it. `xeneonlinux widgets on` and `xeneonlinux widgets off` do the same from a terminal.
+
+Screen Setup holds the display mode (landscape or portrait), pages, and **Screens Personalization**: device background image, widget background, accent and text colors, and widget transparency.
+
+| Widget | What it does |
+|---|---|
+| Image/Video | Shows an image or animated GIF, filled or fitted. |
+| Gallery | Slideshow of every image in a folder. |
+| iFrame | Pins a web address; tapping opens it in your browser. |
+| YouTube Video | Shows the video thumbnail from a YouTube link; tapping opens it. |
+| Twitch Chat | Live public chat for a channel, read anonymously over IRC. |
+| Launch App | Launchers for installed desktop apps. |
+| Sensor Chart | Plots CPU load or temperature, memory, GPU load/temperature/power, VRAM or NVMe temperature over time. |
+| 2 Sensors | Two sensor gauges side by side. |
+| Volume Control | Output volume plus a per-app mixer, using wpctl and pactl. |
+| Media | Current MPRIS track with artwork, progress and playback buttons. |
+| Notifications | Recent desktop notifications from the session bus. |
+| Digital, Flip and Analog Clocks | Time, date, 12/24 hour and optional seconds. |
+
+The Edge's own system monitors, weather and web-based widgets (iCUE's HTML widget builder, SimHub, Stream Deck and similar) are not implemented: they need iCUE's Windows service, WebEngine or closed protocols. Embedded live video is not rendered either; Image/Video covers still images and animated GIFs, and YouTube shows the thumbnail.
+
+The display process picks the monitor whose aspect ratio matches 2560:720. On Wayland it uses layer shell; on X11 it falls back to a fullscreen window.
 
 No USB touch mapping, firmware updates, undocumented vendor commands or input switching. The monitor advertises generic ports that may not exist on the device.

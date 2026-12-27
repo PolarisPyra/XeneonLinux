@@ -1,21 +1,40 @@
 mod device;
-mod slider;
-use slider::{Job, Reply};
+mod feeds;
 mod live;
+mod render;
+mod slider;
+mod ui;
+mod widgets;
+
+use chrono::{DateTime, Local, Timelike};
 use device::{MAX, PRESETS, Picture};
 use gpui::{prelude::*, *};
 use ksni::blocking::TrayMethods;
 use live::{Live, output};
+use slider::{Job, Reply};
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, fs, path::PathBuf, rc::Rc, sync::mpsc::*, thread, time::Duration};
+use std::{
+    cell::Cell,
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+    rc::Rc,
+    sync::{Arc, Mutex, mpsc::*},
+    thread,
+    time::Duration,
+};
+use widgets::{Kind, Layout, Widget};
+
 const NAMES: [&str; 3] = ["Day", "Night", "Gaming"];
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Config {
     profiles: [Option<Picture>; 3],
     lock: bool,
     schedule: bool,
-    hidden: [bool; 4],
+    layout: Layout,
 }
 fn path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -31,10 +50,7 @@ struct Cached {
     on: Option<bool>,
 }
 fn cache_path() -> PathBuf {
-    std::env::var_os("XDG_CACHE_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache"))
-        .join("xeneonlinux/display.json")
+    live::cache_dir().join("display.json")
 }
 impl Cached {
     fn load() -> Self {
@@ -68,6 +84,7 @@ impl Config {
         fs::rename(t, p)
     }
 }
+
 #[derive(Clone, Copy, Debug)]
 enum Action {
     Read,
@@ -125,16 +142,97 @@ fn run(a: Action) -> Response {
     }
     device::state()
 }
+
+/// Data shared between the sampler thread and the UI.
+#[derive(Default)]
+struct Shared {
+    live: Live,
+    locked: bool,
+}
+type State = Arc<Mutex<Shared>>;
+
+fn sampler(state: State) {
+    thread::spawn(move || {
+        let mut live = Live::default();
+        loop {
+            live.sample();
+            let locked = output("loginctl", &["show-session", "self", "-p", "LockedHint", "--value"])
+                == "yes";
+            if let Ok(mut s) = state.lock() {
+                s.live = live.clone();
+                s.locked = locked;
+            }
+            thread::sleep(Duration::from_millis(1500));
+        }
+    });
+}
+
+/// PID of the running Edge widget display process, if any.
+fn edge_pid() -> Option<u32> {
+    let pid: u32 = fs::read_to_string(live::cache_dir().join("edge.pid"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let cmd = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let cmd = String::from_utf8_lossy(&cmd);
+    (cmd.split('\0').nth(1) == Some("edge")).then_some(pid)
+}
+fn edge_alive() -> bool {
+    edge_pid().is_some()
+}
+fn start_edge() {
+    if edge_alive() {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe)
+            .arg("edge")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+fn stop_edge() {
+    if let Some(pid) = edge_pid() {
+        let _ = Command::new("kill").arg(pid.to_string()).status();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Edit {
+    Path,
+    Channel,
+    Wallpaper,
+    Apps,
+}
+#[derive(Clone, Copy)]
+enum PickTarget {
+    Image(u64),
+    Gallery(u64),
+    Wallpaper,
+}
+
 struct Panel {
-    dashboard: bool,
     cfg: Config,
+    layout: Layout,
+    state: State,
+    tab: usize,
+    wpage: usize,
+    sel: Option<u64>,
+    adding: Option<Kind>,
+    editing: Option<Edit>,
+    app_query: String,
+    focus: FocusHandle,
+    pick_tx: Sender<(PickTarget, String)>,
+    pick_rx: Receiver<(PickTarget, String)>,
     saved: Option<Picture>,
     draft: Picture,
     cached_picture: Option<Picture>,
     on: Option<bool>,
     busy: bool,
     msg: String,
-    page: usize,
     tx: Sender<Job>,
     seq: u64,
     syncing: bool,
@@ -142,67 +240,32 @@ struct Panel {
     power_before: Option<Option<bool>>,
     closing: bool,
     thumb: f32,
-    icon: std::sync::Arc<Image>,
+    icon: Arc<Image>,
     rx: Receiver<Reply>,
     actions: Receiver<Action>,
-    live: Live,
-    history: [Vec<f32>; 4],
     drag: Option<usize>,
     tracks: [Rc<Cell<Bounds<Pixels>>>; 6],
     show: bool,
     auto_off: bool,
     last_slot: Option<usize>,
     tray: Option<ksni::blocking::Handle<Tray>>,
+    ticks: u64,
+    now: DateTime<Local>,
 }
 impl Panel {
-    fn start(cx: &mut Context<Self>, dashboard: bool) -> Self {
+    fn start(cx: &mut Context<Self>) -> Self {
         let (tx, jobs) = channel();
         let (replies, rx) = channel();
         thread::spawn(move || slider::worker(jobs, replies));
         let (send, actions) = channel();
-        let (feed, updates) = sync_channel(1);
-        let tray = if dashboard {
-            None
-        } else {
-            Tray(send).spawn().map_err(|e| eprintln!("{e}")).ok()
-        };
-        let (modes, mode_rx) = channel();
-        thread::spawn(move || {
-            let mut mode = (dashboard, false, false);
-            let mut data = Live::default();
-            loop {
-                if let Some(new) = mode_rx.try_iter().last() {
-                    mode = new;
-                }
-                if mode.0 {
-                    data.sample();
-                } else if mode.2 {
-                    data.clock = output("date", &["+%H:%M"]);
-                }
-                let locked = if !mode.1 {
-                    String::new()
-                } else {
-                    output(
-                        "loginctl",
-                        &[
-                            "show-session",
-                            &std::env::var("XDG_SESSION_ID").unwrap_or("self".into()),
-                            "-p",
-                            "LockedHint",
-                            "--value",
-                        ],
-                    )
-                };
-                if feed.send((data.clone(), locked)).is_err() {
-                    break;
-                }
-                thread::sleep(Duration::from_secs(2));
-            }
-        });
+        let tray = Tray(send).spawn().map_err(|e| eprintln!("{e}")).ok();
+        let (pick_tx, pick_rx) = channel();
+        let state: State = Arc::new(Mutex::new(Shared::default()));
+        sampler(state.clone());
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(120))
+                    .timer(Duration::from_millis(250))
                     .await;
                 if this
                     .update(cx, |s, cx| {
@@ -322,49 +385,49 @@ impl Panel {
                             s.do_action(a);
                             cx.notify();
                         }
-                        if let Ok((data, locked)) = updates.try_recv() {
-                            let _ = modes.send((
-                                s.page == 3,
-                                !dashboard && (s.cfg.lock || s.auto_off),
-                                !dashboard && s.cfg.schedule,
-                            ));
-                            if s.page == 3 {
-                                for (h, v) in s.history.iter_mut().zip(data.values) {
-                                    if h.len() == 40 {
-                                        h.remove(0);
-                                    }
-                                    h.push(v.unwrap_or(0.));
-                                }
+                        while let Ok((target, path)) = s.pick_rx.try_recv() {
+                            if path.is_empty() {
+                                continue;
                             }
-                            s.live = data;
-                            if !dashboard && !s.busy && !s.syncing && s.drag.is_none() {
-                                if s.cfg.lock
-                                    && locked == "yes"
-                                    && s.on == Some(true)
-                                    && !s.auto_off
-                                {
-                                    s.auto_off = true;
-                                    s.do_action(Action::Power(false));
-                                } else if s.auto_off && locked == "no" {
-                                    s.auto_off = false;
-                                    s.do_action(Action::Power(true));
-                                } else if s.cfg.schedule
-                                    && s.on == Some(true)
-                                    && s.saved == Some(s.draft)
-                                    && let Some(hour) =
-                                        s.live.clock.get(..2).and_then(|h| h.parse::<usize>().ok())
-                                {
-                                    let slot = usize::from(!(7..21).contains(&hour));
-                                    if Some(slot) != s.last_slot {
-                                        s.last_slot = Some(slot);
-                                        s.do_action(Action::Profile(slot));
+                            match target {
+                                PickTarget::Image(id) => {
+                                    if let Some(w) = s.layout.widget_mut(id) {
+                                        w.settings.path = path;
                                     }
                                 }
+                                PickTarget::Gallery(id) => {
+                                    if let Some(w) = s.layout.widget_mut(id) {
+                                        w.settings.path = path;
+                                    }
+                                }
+                                PickTarget::Wallpaper => s.layout.wallpaper = path,
                             }
-                            if s.page == 3 || s.busy {
-                                cx.notify();
+                            s.save();
+                            cx.notify();
+                        }
+                        s.now = Local::now();
+                        s.ticks = s.ticks.wrapping_add(1);
+                        let locked = s.state.lock().map(|v| v.locked).unwrap_or(false);
+                        if !s.busy && !s.syncing && s.drag.is_none() {
+                            if s.cfg.lock && locked && s.on == Some(true) && !s.auto_off {
+                                s.auto_off = true;
+                                s.do_action(Action::Power(false));
+                            } else if s.auto_off && !locked {
+                                s.auto_off = false;
+                                s.do_action(Action::Power(true));
+                            } else if s.cfg.schedule
+                                && s.on == Some(true)
+                                && s.saved == Some(s.draft)
+                            {
+                                let hour = s.now.hour() as usize;
+                                let slot = usize::from(!(7..21).contains(&hour));
+                                if Some(slot) != s.last_slot {
+                                    s.last_slot = Some(slot);
+                                    s.do_action(Action::Profile(slot));
+                                }
                             }
                         }
+                        cx.notify();
                     })
                     .is_err()
                 {
@@ -374,9 +437,21 @@ impl Panel {
         })
         .detach();
         let cached = Cached::load();
+        let cfg = Config::load();
+        let layout = cfg.layout.clone();
         let mut panel = Self {
-            dashboard,
-            cfg: Config::load(),
+            cfg,
+            layout,
+            state,
+            tab: 0,
+            wpage: 0,
+            sel: None,
+            adding: None,
+            editing: None,
+            app_query: String::new(),
+            focus: cx.focus_handle(),
+            pick_tx,
+            pick_rx,
             saved: if cached.on == Some(true) {
                 cached.picture
             } else {
@@ -387,7 +462,6 @@ impl Panel {
             on: cached.on,
             busy: false,
             msg: String::new(),
-            page: if dashboard { 3 } else { 0 },
             tx,
             seq: 0,
             syncing: false,
@@ -395,24 +469,23 @@ impl Panel {
             power_before: None,
             closing: false,
             thumb: 0.,
-            icon: std::sync::Arc::new(Image::from_bytes(
+            icon: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 include_bytes!("../assets/xeneonlinux.png").to_vec(),
             )),
             rx,
             actions,
-            live: Live::default(),
-            history: Default::default(),
             drag: None,
             tracks: Default::default(),
             show: false,
             auto_off: false,
             last_slot: None,
             tray,
+            ticks: 0,
+            now: Local::now(),
         };
-        if !dashboard {
-            panel.do_action(Action::Read);
-        }
+        panel.sync_edge();
+        panel.do_action(Action::Read);
         panel
     }
     fn do_action(&mut self, a: Action) {
@@ -454,13 +527,24 @@ impl Panel {
             self.msg = "Display worker stopped".into();
         }
     }
-    fn persist(&mut self) {
-        let disk = Config::load();
-        if self.dashboard {
-            self.cfg.profiles = disk.profiles;
-            self.cfg.schedule = disk.schedule;
-            self.cfg.lock = disk.lock;
+    /// Write the current widget layout into the configuration file.
+    fn save(&mut self) {
+        self.cfg.layout = self.layout.clone();
+        if self.cfg.save().is_err() {
+            self.msg = "Unable to save configuration".into();
         }
+    }
+    fn sync_edge(&mut self) {
+        if self.layout.show {
+            if !edge_alive() {
+                start_edge();
+            }
+        } else if edge_alive() {
+            stop_edge();
+        }
+    }
+    fn persist(&mut self) {
+        self.cfg.layout = self.layout.clone();
         self.msg = if self.cfg.save().is_ok() {
             "Saved locally"
         } else {
@@ -496,10 +580,275 @@ impl Panel {
             cx.notify();
         }
     }
+    fn edit_push(&mut self, t: &str) {
+        match self.editing {
+            Some(Edit::Wallpaper) => self.layout.wallpaper.push_str(t),
+            Some(Edit::Apps) => self.app_query.push_str(t),
+            Some(Edit::Path) => {
+                if let Some(id) = self.sel
+                    && let Some(w) = self.layout.widget_mut(id)
+                {
+                    w.settings.path.push_str(t);
+                }
+            }
+            Some(Edit::Channel) => {
+                if let Some(id) = self.sel
+                    && let Some(w) = self.layout.widget_mut(id)
+                {
+                    w.settings.channel.push_str(t);
+                }
+            }
+            None => return,
+        }
+        self.editing_changed();
+    }
+    fn edit_backspace(&mut self) {
+        match self.editing {
+            Some(Edit::Wallpaper) => {
+                self.layout.wallpaper.pop();
+            }
+            Some(Edit::Apps) => {
+                self.app_query.pop();
+            }
+            Some(Edit::Path) => {
+                if let Some(id) = self.sel
+                    && let Some(w) = self.layout.widget_mut(id)
+                {
+                    w.settings.path.pop();
+                }
+            }
+            Some(Edit::Channel) => {
+                if let Some(id) = self.sel
+                    && let Some(w) = self.layout.widget_mut(id)
+                {
+                    w.settings.channel.pop();
+                }
+            }
+            None => return,
+        }
+        self.editing_changed();
+    }
+    fn editing_changed(&mut self) {
+        self.save();
+        self.sync_edge();
+    }
+    fn widget(&self, id: u64) -> Option<&Widget> {
+        let (p, i) = self.layout.find(id)?;
+        Some(&self.layout.pages[p].widgets[i])
+    }
+    fn select(&mut self, id: Option<u64>) {
+        self.sel = id;
+        self.adding = None;
+        self.editing = None;
+    }
+    fn browse(&mut self, target: PickTarget, title: &'static str, dir: bool) {
+        let tx = self.pick_tx.clone();
+        thread::spawn(move || {
+            let zenity = Command::new("zenity")
+                .arg("--file-selection")
+                .arg(format!("--title={title}"))
+                .args(if dir {
+                    vec!["--directory".to_string()]
+                } else {
+                    vec![
+                        "--file-filter=Images | *.png *.jpg *.jpeg *.gif *.webp *.bmp".to_string(),
+                    ]
+                })
+                .output();
+            let path = match zenity {
+                Ok(o) if o.status.success() => {
+                    String::from_utf8_lossy(&o.stdout).trim().to_string()
+                }
+                _ => {
+                    let mut c = Command::new("kdialog");
+                    if dir {
+                        c.arg("--getexistingdirectory");
+                    } else {
+                        c.args(["--getopenfilename", "."]);
+                    }
+                    match c.arg(title).output() {
+                        Ok(o) if o.status.success() => {
+                            String::from_utf8_lossy(&o.stdout).trim().to_string()
+                        }
+                        _ => String::new(),
+                    }
+                }
+            };
+            let _ = tx.send((target, path));
+        });
+    }
 }
-mod ui;
+
+/// The Edge's own output: the wide 2560x720 panel, in either rotation.
+fn edge_display(cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
+    cx.displays().into_iter().find(|d| {
+        let s = d.bounds().size;
+        let (w, h) = (f32::from(s.width), f32::from(s.height));
+        if w <= 0. || h <= 0. {
+            return false;
+        }
+        let (long, short) = (w.max(h), w.min(h));
+        (long / short - 2560. / 720.).abs() < 0.06
+    })
+}
+
+/// Full-window widget surface shown on the Xeneon Edge.
+struct EdgeApp {
+    state: State,
+    layout: Arc<Mutex<Layout>>,
+    page: usize,
+    ticks: u64,
+}
+impl EdgeApp {
+    fn new(cx: &mut Context<Self>, state: State, layout: Arc<Mutex<Layout>>) -> Self {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let alive = this.update(cx, |v, cx| {
+                    let cfg = Config::load();
+                    if !cfg.layout.show {
+                        let _ = fs::remove_file(live::cache_dir().join("edge.pid"));
+                        cx.quit();
+                        return false;
+                    }
+                    {
+                        let mut l = v.layout.lock().unwrap();
+                        if *l != cfg.layout {
+                            *l = cfg.layout;
+                        }
+                    }
+                    v.ticks += 1;
+                    if v.ticks % 30 == 0 {
+                        let n = v.layout.lock().unwrap().pages.len().max(1);
+                        v.page = (v.page + 1) % n;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            state,
+            layout,
+            page: 0,
+            ticks: 0,
+        }
+    }
+}
+impl Render for EdgeApp {
+    fn render(&mut self, w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let layout = self.layout.lock().unwrap().clone();
+        let live = self.state.lock().unwrap().live.clone();
+        let (sw, sh) = render::screen_size(layout.portrait);
+        let vp = w.viewport_size();
+        let scale = (f32::from(vp.width) / sw)
+            .min(f32::from(vp.height) / sh)
+            .max(0.01);
+        let page = self.page.min(layout.pages.len().saturating_sub(1));
+        let c = render::Ctx {
+            live: &live,
+            theme: layout.theme,
+            scale,
+            interactive: true,
+            now: Local::now(),
+        };
+        render::screen(&layout, page, &c)
+    }
+}
+
+fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
+    let display = edge_display(cx);
+    let b = display
+        .as_ref()
+        .map(|d| d.bounds())
+        .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(2560.), px(720.))));
+    let id = display.as_ref().map(|d| d.id());
+    let (s1, l1) = (state.clone(), layout.clone());
+    let opts = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(b)),
+        display_id: id,
+        app_id: Some("xeneonlinux-display".into()),
+        focus: false,
+        kind: WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
+            namespace: "xeneonlinux".into(),
+            layer: gpui::layer_shell::Layer::Top,
+            anchor: gpui::layer_shell::Anchor::TOP
+                | gpui::layer_shell::Anchor::BOTTOM
+                | gpui::layer_shell::Anchor::LEFT
+                | gpui::layer_shell::Anchor::RIGHT,
+            keyboard_interactivity: gpui::layer_shell::KeyboardInteractivity::None,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let task = cx.open_window(opts, move |w, cx| {
+        w.set_window_title("Xeneon Edge Display");
+        cx.new(|cx| EdgeApp::new(cx, s1, l1))
+    });
+    cx.spawn(async move |cx| {
+        if let Err(e) = task.await {
+            eprintln!("Layer shell unavailable ({e}); using a fullscreen window");
+            let opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Fullscreen(b)),
+                display_id: id,
+                app_id: Some("xeneonlinux-display".into()),
+                ..Default::default()
+            };
+            cx.update(|cx| {
+                cx.open_window(opts, move |w, cx| {
+                    w.set_window_title("Xeneon Edge Display");
+                    cx.new(|cx| EdgeApp::new(cx, state, layout))
+                })
+                .detach_and_log_err(cx);
+            });
+        }
+    })
+    .detach();
+}
+
+fn edge_main() {
+    if edge_alive() {
+        return;
+    }
+    let pidfile = live::cache_dir().join("edge.pid");
+    if let Some(dir) = pidfile.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Ok(mut f) = fs::File::create(&pidfile) {
+        let _ = write!(f, "{}", std::process::id());
+    }
+    let cfg = Config::load();
+    if !cfg.layout.show {
+        let _ = fs::remove_file(&pidfile);
+        return;
+    }
+    let state: State = Arc::new(Mutex::new(Shared::default()));
+    sampler(state.clone());
+    let layout = Arc::new(Mutex::new(cfg.layout));
+    gpui_platform::application().run(move |cx| {
+        cx.on_window_closed(|cx, _| {
+            let _ = fs::remove_file(live::cache_dir().join("edge.pid"));
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        open_edge(cx, state.clone(), layout.clone());
+    });
+}
+
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
+    if arg == "edge" {
+        edge_main();
+        return;
+    }
     if arg == "game" {
         let mut args = std::env::args_os().skip(2);
         let Some(program) = args.next() else {
@@ -510,7 +859,7 @@ fn main() {
         if restore && let Err(e) = device::switch(false) {
             eprintln!("{e}")
         }
-        let status = std::process::Command::new(program).args(args).status();
+        let status = Command::new(program).args(args).status();
         if restore && let Err(e) = device::switch(true) {
             eprintln!("{e}")
         }
@@ -518,6 +867,26 @@ fn main() {
             eprintln!("{e}");
             127
         }));
+    }
+    if arg == "widgets" {
+        let mut cfg = Config::load();
+        let on = match std::env::args().nth(2).as_deref() {
+            Some("on") => true,
+            Some("off") => false,
+            _ => !cfg.layout.show,
+        };
+        cfg.layout.show = on;
+        if cfg.save().is_err() {
+            eprintln!("Unable to save configuration");
+            std::process::exit(1);
+        }
+        if on {
+            start_edge();
+        } else {
+            stop_edge();
+        }
+        println!("Widget display: {}", if on { "On" } else { "Off" });
+        return;
     }
     if !matches!(arg.as_str(), "" | "dashboard") {
         let cfg = Config::load();
@@ -535,7 +904,7 @@ fn main() {
             }
             _ => {
                 println!(
-                    "xeneonlinux [dashboard|status|on|off|toggle|reset|day|night|gaming|game COMMAND]"
+                    "xeneonlinux [status|on|off|toggle|reset|widgets on|off|day|night|gaming|game COMMAND]"
                 );
                 return;
             }
@@ -564,17 +933,17 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1000.), px(650.)), cx);
+        let bounds = Bounds::centered(None, size(px(1180.), px(760.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some("xeneonlinux".into()),
-                window_min_size: Some(size(px(840.), px(560.))),
+                window_min_size: Some(size(px(980.), px(640.))),
                 ..Default::default()
             },
-            move |w, cx| {
+            |w, cx| {
                 w.set_window_title("Xeneon Edge");
-                let panel = cx.new(|cx| Panel::start(cx, arg == "dashboard"));
+                let panel = cx.new(Panel::start);
                 let weak = panel.downgrade();
                 w.on_window_should_close(cx, move |_, cx| {
                     weak.update(cx, |s, cx| {

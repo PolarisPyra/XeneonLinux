@@ -29,11 +29,11 @@ StartupWMClass=xeneonlinux
 Terminal=false
 Categories=Utility;
 Keywords=Corsair;Xeneon;iCUE;Monitor;
-Actions=Dashboard;Toggle;
+Actions=Widgets;Toggle;
 
-[Desktop Action Dashboard]
-Name=Open Dashboard
-Exec="$bin" dashboard
+[Desktop Action Widgets]
+Name=Toggle Widget Screen
+Exec="$bin" widgets
 
 [Desktop Action Toggle]
 Name=Toggle Power

@@ -1,29 +1,47 @@
 use super::*;
-const MINT: u32 = 0x71efd1;
-const MUTED: u32 = 0x9caab9;
-const BG: u32 = 0x0c1016;
-const TILE: u32 = 0x161d26;
-const COLORS: [u32; 4] = [MINT, 0xafa1ff, 0x76bcff, 0xffb676];
-const METRICS: [&str; 4] = ["CPU load", "Memory", "GPU load", "GPU temp"];
+use widgets::{SENSORS, SIZES, Sensor};
+
+const SIDEBAR: u32 = 0x131313;
+const MAIN: u32 = 0x1f1f1f;
+const CARD: u32 = 0x2b2b2b;
+const HI: u32 = 0x3a3a3a;
+const FIELD: u32 = 0x141414;
+const LINE: u32 = 0x3d3d3d;
+const YELLOW: u32 = 0xebe81a;
+const TEXT: u32 = 0xffffff;
+const MUTED: u32 = 0x9a9a9a;
+const TABS: [&str; 5] = ["Widgets", "Screen Setup", "Display", "Color", "Profiles"];
+const PALETTE: [u32; 10] = [
+    0x000000, 0x1f1f1f, 0x2b2b2b, 0xffffff, 0xebe81a, 0x407dfe, 0x37b6ff, 0xff4d4d, 0x4dd07a, 0x9147ff,
+];
+
 fn row() -> Div {
     div().flex().items_center().gap_3()
 }
-fn col() -> Div {
+fn colx() -> Div {
     div().flex().flex_col().gap_3()
 }
 fn card() -> Div {
-    col()
-        .bg(rgb(TILE))
-        .rounded_xl()
-        .p_5()
-        .border_1()
-        .border_color(rgb(0x28313d))
+    colx().bg(rgb(CARD)).rounded_lg().p_4()
 }
 fn label(t: impl Into<SharedString>) -> Div {
     div().text_color(rgb(MUTED)).text_sm().child(t.into())
 }
 fn heading(t: &'static str) -> Div {
-    div().text_xl().font_weight(FontWeight::SEMIBOLD).child(t)
+    div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t)
+}
+fn glyph_tile(kind: Kind, big: bool) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(rgb(SIDEBAR))
+        .size(px(if big { 46. } else { 38. }))
+        .text_color(rgb(YELLOW))
+        .text_size(px(if big { 24. } else { 20. }))
+        .child(kind.glyph())
 }
 fn btn(
     id: impl Into<ElementId>,
@@ -34,21 +52,38 @@ fn btn(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .rounded_md()
+        .flex_none()
+        .rounded(px(4.))
         .px_3()
-        .py_2()
+        .py_1()
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .bg(rgb(if active { MINT } else { 0x25303d }))
-        .text_color(rgb(if active { BG } else { 0xe0e8f2 }))
-        .hover(move |d| d.bg(rgb(if active { 0xa1ffe7 } else { 0x354456 })))
+        .when(active, |d| d.bg(rgb(YELLOW)).text_color(rgb(0x000000)))
+        .when(!active, |d| d.bg(rgb(HI)).text_color(rgb(TEXT)))
+        .hover(move |d| d.bg(rgb(if active { 0xfff45a } else { 0x4a4a4a })))
         .child(text.into())
         .on_click(cx.listener(move |s, _, w, cx| {
             f(s, w);
             cx.notify()
         }))
 }
+fn swatch(color: u32, selected: bool, id: impl Into<ElementId>, cx: &mut Context<Panel>, f: impl Fn(&mut Panel) + 'static) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(22.))
+        .rounded(px(4.))
+        .bg(rgb(color))
+        .border_2()
+        .border_color(rgb(if selected { YELLOW } else { LINE }))
+        .cursor_pointer()
+        .on_click(cx.listener(move |s, _, _, _| {
+            f(s);
+            s.save();
+            s.sync_edge();
+        }))
+}
+
 impl Panel {
     fn slider(&self, i: usize, cx: &mut Context<Self>) -> Div {
         let v = self.draft[i];
@@ -57,18 +92,11 @@ impl Panel {
         } else {
             v as f32 / MAX[i] as f32
         };
-        let color = [MINT, MINT, MINT, 0xff888c, 0x85df98, 0x78afff][i];
+        let color = [YELLOW, YELLOW, YELLOW, 0xff888c, 0x85df98, 0x78afff][i];
         let track = self.tracks[i].clone();
         row()
             .child(div().w(px(91.)).child(
-                [
-                    "Brightness",
-                    "Contrast",
-                    "Sharpness",
-                    "Red",
-                    "Green",
-                    "Blue",
-                ][i],
+                ["Brightness", "Contrast", "Sharpness", "Red", "Green", "Blue"][i],
             ))
             .child(btn(("dec", i), "−", false, cx, move |s, _| {
                 s.set_value(i, s.draft[i].saturating_sub(1))
@@ -91,7 +119,7 @@ impl Panel {
                             .w_full()
                             .rounded_full()
                             .h(px(6.))
-                            .bg(rgb(0x334051))
+                            .bg(rgb(LINE))
                             .child(
                                 div()
                                     .rounded_full()
@@ -148,8 +176,8 @@ impl Panel {
                 }))
                 .child(label("Use Wake or Refresh to reconnect."));
         }
-        let color = self.page == 1;
-        let mut body = card().gap_5().child(
+        let color = self.tab == 3;
+        let mut body = card().gap_4().child(
             row()
                 .justify_between()
                 .child(heading(if color {
@@ -224,10 +252,10 @@ impl Panel {
                     })),
             );
         }
-        col().child(list).child(
+        colx().gap_4().child(list).child(
             card()
                 .child(heading("Automation"))
-                .child(label("Runs while Xeneon Edge is open or minimized."))
+                .child(label("Runs while Xeneon Edge is open."))
                 .child(
                     row()
                         .justify_between()
@@ -253,7 +281,8 @@ impl Panel {
                             self.cfg.schedule,
                             cx,
                             |s, _| {
-                                if s.cfg.schedule || s.cfg.profiles[..2].iter().all(Option::is_some)
+                                if s.cfg.schedule
+                                    || s.cfg.profiles[..2].iter().all(Option::is_some)
                                 {
                                     s.cfg.schedule = !s.cfg.schedule;
                                     s.last_slot = None;
@@ -266,207 +295,984 @@ impl Panel {
                 ),
         )
     }
-    fn dash(&self, w: &Window, cx: &mut Context<Self>) -> Div {
-        let wide = w.viewport_size().width > px(1400.);
-        let mut cards = row().w_full();
-        let mut options = row();
-        for i in 0..4 {
-            options = options.child(btn(
-                ("metric", i),
-                METRICS[i],
-                !self.cfg.hidden[i],
-                cx,
-                move |s, _| {
-                    s.cfg.hidden[i] = !s.cfg.hidden[i];
-                    s.persist()
-                },
-            ));
-            if self.cfg.hidden[i] {
-                continue;
-            }
-            let mut graph = row()
-                .items_end()
-                .h(px(if wide { 130. } else { 65. }))
-                .gap(px(2.));
-            for j in 0..40 {
-                let val = self.history[i].get(j).copied().unwrap_or(0.);
-                graph = graph.child(
-                    div()
-                        .flex_1()
-                        .rounded_sm()
-                        .bg(rgb(COLORS[i]))
-                        .h(relative((val / 100.).clamp(0.025, 1.))),
-                );
-            }
-            cards = cards.child(
-                card()
-                    .flex_1()
-                    .child(label(METRICS[i]))
+
+    fn field(
+        &self,
+        id: String,
+        edit: Edit,
+        value: &str,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let active = self.editing == Some(edit);
+        let text = if active {
+            format!("{value}│")
+        } else if value.is_empty() {
+            placeholder.to_string()
+        } else {
+            value.to_string()
+        };
+        div()
+            .id(id)
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .px_3()
+            .py_2()
+            .rounded(px(4.))
+            .bg(rgb(FIELD))
+            .border_1()
+            .border_color(rgb(if active { YELLOW } else { LINE }))
+            .text_sm()
+            .cursor_text()
+            .text_color(if value.is_empty() && !active {
+                rgb(MUTED)
+            } else {
+                rgb(TEXT)
+            })
+            .track_focus(&self.focus)
+            .child(text)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |s, _, w, cx| {
+                    s.editing = Some(edit);
+                    w.focus(&s.focus, cx);
+                    cx.notify();
+                }),
+            )
+    }
+
+    fn catalog(&self, cx: &mut Context<Self>) -> Div {
+        let mut list = colx().gap_2().child(heading("Create Widget")).child(label(
+            "Choose a widget type, then place it on the Edge screen.",
+        ));
+        for kind in widgets::CATALOG {
+            list = list.child(
+                div()
+                    .id(format!("cat-{}", kind as usize))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .p_2()
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(HI)))
+                    .child(glyph_tile(kind, false))
                     .child(
-                        div()
-                            .text_size(px(if wide { 68. } else { 32. }))
-                            .text_color(rgb(COLORS[i]))
+                        colx()
+                            .gap_0p5()
+                            .min_w_0()
+                            .flex_1()
                             .child(
-                                self.live.values[i]
-                                    .map(|v| format!("{v:.0}{}", if i == 3 { "°C" } else { "%" }))
-                                    .unwrap_or("—".into()),
-                            ),
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(kind.name()),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child(kind.info())),
                     )
-                    .child(graph),
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.select(None);
+                        s.adding = Some(kind);
+                        cx.notify();
+                    })),
             );
         }
-        let mut media = row().bg(rgb(TILE)).rounded_xl().p_5().child(
-            col()
-                .gap_1()
-                .flex_1()
-                .min_w_0()
-                .child(div().truncate().child(self.live.title.clone()))
-                .child(label(self.live.artist.clone()).truncate()),
-        );
-        if !self.live.player.is_empty() {
-            for (title, method) in [
-                ("Previous", "Previous"),
-                ("Play / Pause", "PlayPause"),
-                ("Next", "Next"),
-            ] {
-                media = media.child(btn(title, title, false, cx, move |s, _| {
-                    live::media(s.live.player.clone(), method)
-                }));
+        card().child(list)
+    }
+
+    fn settings(&self, id: u64, kind: Kind, cx: &mut Context<Self>) -> Div {
+        let Some(w) = self.widget(id) else {
+            return div();
+        };
+        let s = w.settings.clone();
+        let mut c = colx().gap_3();
+        let path_input = |c: Div, placeholder: &'static str, target: Option<PickTarget>, dir: bool, cx: &mut Context<Panel>| {
+            let mut r = row().gap_2();
+            r = r.child(self.field(format!("path-{id}"), Edit::Path, &s.path, placeholder, cx));
+            if let Some(target) = target {
+                r = r.child(btn(
+                    format!("browse-{id}"),
+                    "Browse…",
+                    false,
+                    cx,
+                    move |s, _| s.browse(target, "Choose a file", dir),
+                ));
             }
+            c.child(r)
+        };
+        match kind {
+            Kind::ImageVideo => {
+                c = c.child(label("Image"));
+                c = path_input(
+                    c,
+                    "Choose an image or GIF",
+                    Some(PickTarget::Image(id)),
+                    false,
+                    cx,
+                );
+                c = c.child(row().gap_2().child(label("Scaling")).flex_1().child(btn(
+                    format!("fill-{id}"),
+                    if s.fill { "Fill" } else { "Fit" },
+                    s.fill,
+                    cx,
+                    move |s, _| {
+                        if let Some(w) = s.layout.widget_mut(id) {
+                            w.settings.fill = !w.settings.fill;
+                        }
+                        s.save();
+                        s.sync_edge();
+                    },
+                )));
+            }
+            Kind::Gallery => {
+                c = c.child(label("Folder"));
+                c = path_input(
+                    c,
+                    "Choose a folder of images",
+                    Some(PickTarget::Gallery(id)),
+                    true,
+                    cx,
+                );
+                let mut delay = row().gap_2().child(label("Slideshow delay").flex_1());
+                delay = delay.child(btn(
+                    format!("ddec-{id}"),
+                    "−",
+                    false,
+                    cx,
+                    move |s, _| {
+                        if let Some(w) = s.layout.widget_mut(id) {
+                            w.settings.delay = w.settings.delay.saturating_sub(1).max(1);
+                        }
+                        s.save();
+                        s.sync_edge();
+                    },
+                ));
+                delay = delay.child(div().w(px(64.)).text_center().child(format!("{} s", s.delay)));
+                delay = delay.child(btn(format!("dinc-{id}"), "+", false, cx, move |s, _| {
+                    if let Some(w) = s.layout.widget_mut(id) {
+                        w.settings.delay = (w.settings.delay + 1).min(120);
+                    }
+                    s.save();
+                    s.sync_edge();
+                }));
+                c = c.child(delay);
+            }
+            Kind::IFrame => {
+                c = c.child(label("Web address"));
+                c = path_input(c, "https://example.com", None, false, cx);
+                c = c.child(label("Tap the widget to open the page in your browser."));
+            }
+            Kind::YouTube => {
+                c = c.child(label("YouTube link"));
+                c = path_input(c, "https://youtu.be/…", None, false, cx);
+                c = c.child(label("Shows the video thumbnail. Tap to open it."));
+            }
+            Kind::TwitchChat => {
+                c = c.child(label("Channel"));
+                c = c.child(self.field(
+                    format!("channel-{id}"),
+                    Edit::Channel,
+                    &s.channel,
+                    "channel name",
+                    cx,
+                ));
+                c = c.child(label("Reads public chat anonymously."));
+            }
+            Kind::LaunchApp => {
+                c = c.child(label("Apps"));
+                if s.apps.is_empty() {
+                    c = c.child(label("No apps added yet."));
+                }
+                for (i, app) in s.apps.iter().enumerate() {
+                    let name = app.name.clone();
+                    let key = name.clone();
+                    c = c.child(
+                        row().child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .child(name),
+                        )
+                        .child(btn(
+                            format!("rmapp-{id}-{i}"),
+                            "Remove",
+                            false,
+                            cx,
+                            move |s, _| {
+                                if let Some(w) = s.layout.widget_mut(id) {
+                                    w.settings.apps.retain(|a| a.name != key);
+                                }
+                                s.save();
+                                s.sync_edge();
+                            },
+                        )),
+                    );
+                }
+                c = c.child(self.field(
+                    format!("apps-{id}"),
+                    Edit::Apps,
+                    &self.app_query,
+                    "Search apps",
+                    cx,
+                ));
+                let query = self.app_query.to_lowercase();
+                let mut list = colx().gap_1();
+                let mut count = 0;
+                for app in feeds::apps() {
+                    if !query.is_empty() && !app.name.to_lowercase().contains(&query) {
+                        continue;
+                    }
+                    if s.apps.iter().any(|a| a.id == app.id) {
+                        continue;
+                    }
+                    if count >= 40 {
+                        break;
+                    }
+                    count += 1;
+                    let app = app.clone();
+                    list = list.child(
+                        div()
+                            .id(format!("pickapp-{id}-{}", app.id))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(rgb(HI)))
+                            .child(div().flex_1().min_w_0().truncate().text_sm().child(app.name.clone()))
+                            .child(div().text_xs().text_color(rgb(YELLOW)).child("+"))
+                            .on_click(cx.listener(move |s, _, _, cx| {
+                                if let Some(w) = s.layout.widget_mut(id) {
+                                    w.settings.apps.push(app.clone());
+                                }
+                                s.save();
+                                s.sync_edge();
+                                cx.notify();
+                            })),
+                    );
+                }
+                if count > 0 {
+                    c = c.child(
+                        div()
+                            .id(format!("applist-{id}"))
+                            .max_h(px(220.))
+                            .overflow_y_scroll()
+                            .child(list),
+                    );
+                }
+            }
+            Kind::SensorChart => {
+                c = c.child(label("Sensor"));
+                c = c.child(self.sensor_picker(id, 0, s.sensors[0], cx));
+            }
+            Kind::TwoSensors => {
+                c = c.child(label("Left sensor"));
+                c = c.child(self.sensor_picker(id, 0, s.sensors[0], cx));
+                c = c.child(label("Right sensor"));
+                c = c.child(self.sensor_picker(id, 1, s.sensors[1], cx));
+            }
+            Kind::DigitalClock | Kind::FlipClock => {
+                c = c.child(self.toggle_row(id, "24-hour clock", s.h24, |s| &mut s.h24, cx));
+            }
+            Kind::AnalogClock => {}
+            _ => {}
         }
-        col()
-            .gap_5()
+        if matches!(
+            kind,
+            Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock
+        ) {
+            let secs = s.seconds;
+            c = c.child(
+                row().justify_between().child("Show seconds").child(btn(
+                    format!("secs-{id}"),
+                    if secs { "On" } else { "Off" },
+                    secs,
+                    cx,
+                    move |s, _| {
+                        if let Some(w) = s.layout.widget_mut(id) {
+                            w.settings.seconds = !w.settings.seconds;
+                        }
+                        s.save();
+                        s.sync_edge();
+                    },
+                )),
+            );
+        }
+        if matches!(kind, Kind::Media | Kind::VolumeControl | Kind::Notifications) {
+            c = c.child(label(kind.info()));
+        }
+        c
+    }
+
+    fn toggle_row(
+        &self,
+        id: u64,
+        name: &'static str,
+        value: bool,
+        field: fn(&mut widgets::Settings) -> &mut bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        row().justify_between().child(name).child(btn(
+            format!("tg-{id}-{name}"),
+            if value { "On" } else { "Off" },
+            value,
+            cx,
+            move |s, _| {
+                if let Some(w) = s.layout.widget_mut(id) {
+                    *field(&mut w.settings) = !*field(&mut w.settings);
+                }
+                s.save();
+                s.sync_edge();
+            },
+        ))
+    }
+
+    fn sensor_picker(
+        &self,
+        id: u64,
+        slot: usize,
+        current: Sensor,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut chips = div().flex().flex_wrap().gap_2();
+        for sensor in SENSORS {
+            chips = chips.child(btn(
+                format!("sensor-{id}-{slot}-{}", sensor as usize),
+                sensor.name(),
+                current == sensor,
+                cx,
+                move |s, _| {
+                    if let Some(w) = s.layout.widget_mut(id) {
+                        w.settings.sensors[slot] = sensor;
+                    }
+                    s.save();
+                    s.sync_edge();
+                },
+            ));
+        }
+        chips
+    }
+
+    fn configure(&self, id: u64, cx: &mut Context<Self>) -> Div {
+        let Some(w) = self.widget(id) else {
+            return self.catalog(cx);
+        };
+        let (kind, size, slot) = (w.kind, w.size, w.slot);
+        let mut body = colx().gap_4().child(
+            row()
+                .justify_between()
+                .child(row().gap_3().child(glyph_tile(kind, true)).child(heading(kind.name())))
+                .child(btn(("done", id), "Done", false, cx, |s, _| s.select(None))),
+        );
+        body = body.child(self.settings(id, kind, cx));
+        let mut sizes = row().gap_2();
+        for s in SIZES {
+            sizes = sizes.child(btn(
+                format!("size-{id}-{}", s as usize),
+                s.name(),
+                size == s,
+                cx,
+                move |st, _| {
+                    if st.layout.resize(id, s) {
+                        st.save();
+                        st.sync_edge();
+                    } else {
+                        st.msg = "No room for that size on this page".into();
+                    }
+                },
+            ));
+        }
+        body = body
+            .child(colx().gap_1().child(label("Size")).child(sizes))
+            .child(row().justify_between().child(label(format!("Anchor slot {}", slot + 1))).child(
+                btn(("delete", id), "Delete Widget", false, cx, move |s, _| {
+                    s.layout.remove(id);
+                    s.select(None);
+                    s.save();
+                    s.sync_edge();
+                }),
+            ));
+        card().child(body)
+    }
+
+    fn adding_panel(&self, kind: Kind, cx: &mut Context<Self>) -> Div {
+        let page = self.layout.pages.get(self.wpage);
+        let fits = page.is_some_and(|p| p.fits_for(kind));
+        let body = colx().gap_3()
             .child(
                 row()
                     .justify_between()
-                    .child(heading("System monitor"))
-                    .child(div().text_2xl().child(self.live.clock.clone()))
-                    .child(btn(
-                        "full",
-                        if w.is_fullscreen() {
-                            "Exit fullscreen"
+                    .child(row().gap_3().child(glyph_tile(kind, true)).child(heading(kind.name())))
+                    .child(btn("cancel-add", "Cancel", false, cx, |s, _| s.adding = None)),
+            )
+            .child(label(kind.info()))
+            .child(label(format!(
+                "Default size: {}. {}",
+                kind.default_size().name(),
+                if fits {
+                    "Click a highlighted slot on the screen to place it."
+                } else {
+                    "There is no free spot for this size. Resize or remove a widget, or add a page."
+                }
+            )));
+        card().child(body)
+    }
+
+    fn side(&self, cx: &mut Context<Self>) -> Div {
+        let inner = if let Some(kind) = self.adding {
+            self.adding_panel(kind, cx)
+        } else if let Some(id) = self.sel {
+            self.configure(id, cx)
+        } else {
+            self.catalog(cx)
+        };
+        div().flex_none().w(px(400.)).child(inner)
+    }
+
+    fn widgets(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let l = &self.layout;
+        let vw = f32::from(w.viewport_size().width);
+        let pw = (vw - 220. - 400. - 120.).clamp(360., 1200.);
+        let scale = pw / render::EDGE.0;
+        let ph = render::EDGE.1 * scale;
+        let page = self.wpage.min(l.pages.len().saturating_sub(1));
+        let live = self.state.lock().unwrap().live.clone();
+        let c = render::Ctx {
+            live: &live,
+            theme: l.theme,
+            scale,
+            interactive: false,
+            now: self.now,
+        };
+        // Page tabs
+        let mut pages = row().gap_2();
+        for i in 0..l.pages.len() {
+            pages = pages.child(btn(
+                ("wpage", i),
+                format!("Page {}", i + 1),
+                i == page,
+                cx,
+                move |s, _| {
+                    s.wpage = i;
+                    s.select(None);
+                },
+            ));
+        }
+        pages = pages.child(btn("addpage", "+ Add Page", false, cx, |s, _| {
+            s.layout.pages.push(widgets::Page::default());
+            s.wpage = s.layout.pages.len() - 1;
+            s.select(None);
+            s.save();
+            s.sync_edge();
+        }));
+        let header = row().justify_between().child(pages).child(label(format!(
+            "{} × {} · {} · {} page{}",
+            render::EDGE.0 as u32,
+            render::EDGE.1 as u32,
+            if l.portrait { "Portrait" } else { "Landscape" },
+            l.pages.len(),
+            if l.pages.len() == 1 { "" } else { "s" }
+        )));
+
+        // Screen preview with edit overlays
+        let mut screen = div()
+            .relative()
+            .flex_none()
+            .w(px(pw))
+            .h(px(ph))
+            .rounded(px(8.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(0x000000))
+            .child(render::screen(l, page, &c));
+        if let Some(kind) = self.adding {
+            for slot in 0..widgets::SLOTS {
+                let fits = l
+                    .pages
+                    .get(page)
+                    .is_some_and(|p| p.fits(slot, kind.default_size(), None));
+                if !fits {
+                    continue;
+                }
+                let (x, y, fw, fh) = render::rect(slot, kind.default_size(), l.portrait);
+                screen = screen.child(
+                    div()
+                        .id(("addslot", slot))
+                        .absolute()
+                        .left(relative(x))
+                        .top(relative(y))
+                        .w(relative(fw))
+                        .h(relative(fh))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0xebe81a26))
+                        .border_2()
+                        .border_color(rgb(YELLOW))
+                        .cursor_pointer()
+                        .text_2xl()
+                        .text_color(rgb(YELLOW))
+                        .child("+")
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(kind) = s.adding
+                                && let Some(id) = s.layout.add(page, slot, kind)
+                            {
+                                s.sel = Some(id);
+                                s.adding = None;
+                                s.save();
+                                s.sync_edge();
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+        } else if let Some(p) = l.pages.get(page) {
+            for widget in &p.widgets {
+                let wid = widget.id;
+                let (x, y, fw, fh) = render::rect(widget.slot, widget.size, l.portrait);
+                let selected = self.sel == Some(wid);
+                screen = screen.child(
+                    div()
+                        .id(("wslot", wid))
+                        .absolute()
+                        .left(relative(x))
+                        .top(relative(y))
+                        .w(relative(fw))
+                        .h(relative(fh))
+                        .when(selected, |d| d.border_2().border_color(rgb(YELLOW)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.select(Some(wid));
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+
+        let mut left = colx().gap_3().child(header).child(screen);
+        {
+            let mut remove = row().gap_2();
+            for (i, pg) in l.pages.iter().enumerate() {
+                remove = remove.child(btn(
+                    ("delpage", i),
+                    format!("Remove Page {} ({})", i + 1, pg.widgets.len()),
+                    false,
+                    cx,
+                    move |s, _| {
+                        if s.layout.pages.len() <= 1 {
+                            s.msg = "Keep at least one page".into();
                         } else {
-                            "Fullscreen"
-                        },
-                        false,
+                            s.layout.pages.remove(i);
+                            s.wpage = s.wpage.min(s.layout.pages.len() - 1);
+                            s.select(None);
+                            s.save();
+                            s.sync_edge();
+                        }
+                    },
+                ));
+            }
+            left = left.child(remove);
+        }
+        left = left.child(if l.show {
+            label("The widget screen is running on the Edge. Click a widget to configure it.")
+        } else {
+            row()
+                .justify_between()
+                .child(label("The widget screen is off."))
+                .child(btn("show-on", "Show on Edge", true, cx, |s, _| {
+                    s.layout.show = true;
+                    s.save();
+                    s.sync_edge();
+                    s.msg = "Widget display started".into();
+                }))
+        });
+
+        row()
+            .items_start()
+            .gap_5()
+            .child(div().flex_1().min_w_0().child(left))
+            .child(self.side(cx))
+    }
+
+    fn screen_setup(&self, cx: &mut Context<Self>) -> Div {
+        let l = &self.layout;
+        let mut mode = row().gap_2();
+        for p in [false, true] {
+            mode = mode.child(btn(
+                ("orient", usize::from(p)),
+                if p { "Portrait" } else { "Landscape" },
+                l.portrait == p,
+                cx,
+                move |s, _| {
+                    s.layout.portrait = p;
+                    s.save();
+                    s.sync_edge();
+                },
+            ));
+        }
+        let show = card()
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        colx()
+                            .gap_1()
+                            .child(heading("Show widgets on the Edge"))
+                            .child(label(if l.show {
+                                "The widget screen is running on the Xeneon Edge."
+                            } else {
+                                "Render your pages fullscreen on the Xeneon Edge."
+                            })),
+                    )
+                    .child(btn(
+                        "show",
+                        if l.show { "On" } else { "Off" },
+                        l.show,
                         cx,
-                        |_, w| w.toggle_fullscreen(),
+                        |s, _| {
+                            s.layout.show = !s.layout.show;
+                            s.save();
+                            s.sync_edge();
+                            s.msg = if s.layout.show {
+                                "Widget display started".into()
+                            } else {
+                                "Widget display stopped".into()
+                            };
+                        },
                     )),
             )
-            .child(cards)
-            .child(media)
-            .child(options)
+            .child(label("Tip: point the desktop wallpaper on the Edge to black for the cleanest look."));
+
+        let mut pages = colx().gap_2().child(heading("Pages"));
+        for (i, pg) in l.pages.iter().enumerate() {
+            pages = pages.child(
+                row()
+                    .justify_between()
+                    .child(format!("Page {}", i + 1))
+                    .child(label(format!("{} widget(s)", pg.widgets.len()))),
+            );
+        }
+        pages = pages.child(row().gap_2().child(btn("addpage2", "+ Add Page", false, cx, |s, _| {
+            s.layout.pages.push(widgets::Page::default());
+            s.save();
+            s.sync_edge();
+        })));
+
+        let mut theme_rows = colx().gap_2();
+        for (name, field, current) in [
+            ("Device background", 0usize, l.theme.background),
+            ("Widget background", 1, l.theme.widget),
+            ("Widget accent", 2, l.theme.accent),
+            ("Widget text", 3, l.theme.text),
+        ] {
+            let mut sw = row().gap_2();
+            for color in PALETTE {
+                sw = sw.child(swatch(
+                    color,
+                    current == color,
+                    format!("sw-{field}-{color:06x}"),
+                    cx,
+                    move |s| s.set_theme(field, color),
+                ));
+            }
+            theme_rows = theme_rows.child(row().child(div().w(px(150.)).child(name)).child(sw));
+        }
+        let transparency = row().gap_2().child(label("Widget transparency").flex_1());
+        let transparency = transparency
+            .child(btn("tr-dec", "−", false, cx, |s, _| {
+                s.layout.theme.transparency = s.layout.theme.transparency.saturating_sub(10)
+            }))
+            .child(
+                div()
+                    .w(px(56.))
+                    .text_center()
+                    .child(format!("{}%", l.theme.transparency)),
+            )
+            .child(btn("tr-inc", "+", false, cx, |s, _| {
+                s.layout.theme.transparency = (s.layout.theme.transparency + 10).min(100)
+            }));
+        let personalization = card()
+            .child(heading("Screens Personalization"))
+            .child(label("Device background"))
+            .child(
+                row().gap_2()
+                    .child(self.field(
+                        "wallpaper".into(),
+                        Edit::Wallpaper,
+                        &l.wallpaper,
+                        "Image shown behind the widgets",
+                        cx,
+                    ))
+                    .child(btn("wbrowse", "Browse…", false, cx, |s, _| {
+                        s.browse(PickTarget::Wallpaper, "Choose a background image", false)
+                    }))
+                    .child(btn("wclear", "Clear", false, cx, |s, _| {
+                        s.layout.wallpaper.clear();
+                        s.save();
+                        s.sync_edge();
+                    })),
+            )
+            .child(theme_rows)
+            .child(transparency)
+            .child(
+                row().justify_between().child(label("Restore the iCUE look")).child(btn(
+                    "theme-reset",
+                    "Reset to Default",
+                    false,
+                    cx,
+                    |s, _| {
+                        s.layout.theme = widgets::Theme::default();
+                        s.layout.wallpaper.clear();
+                        s.save();
+                        s.sync_edge();
+                    },
+                )),
+            );
+
+        colx()
+            .gap_4()
+            .child(
+                card()
+                    .child(heading("Display mode"))
+                    .child(label("Match how the Edge is rotated in your desktop settings."))
+                    .child(mode),
+            )
+            .child(show)
+            .child(card().child(pages))
+            .child(personalization)
+    }
+
+    fn set_theme(&mut self, field: usize, color: u32) {
+        match field {
+            0 => self.layout.theme.background = color,
+            1 => self.layout.theme.widget = color,
+            2 => self.layout.theme.accent = color,
+            _ => self.layout.theme.text = color,
+        }
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> Div {
+        let mut nav = colx().gap_1();
+        for (i, name) in TABS.into_iter().enumerate() {
+            let active = self.tab == i;
+            nav = nav.child(
+                div()
+                    .id(("tab", i))
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .py_2()
+                    .cursor_pointer()
+                    .border_l_2()
+                    .border_color(rgb(if active { YELLOW } else { SIDEBAR }))
+                    .when(active, |d| d.bg(rgb(MAIN)).text_color(rgb(TEXT)))
+                    .when(!active, |d| d.text_color(rgb(0xc8c8c8)).hover(|d| d.bg(rgb(0x1a1a1a))))
+                    .text_sm()
+                    .child(name)
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        s.tab = i;
+                        s.editing = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        let on = self.on == Some(true);
+        colx()
+            .gap_0()
+            .flex_none()
+            .w(px(220.))
+            .h_full()
+            .bg(rgb(SIDEBAR))
+            .border_r_1()
+            .border_color(rgb(0x0a0a0a))
+            .child(
+                row()
+                    .gap_3()
+                    .px_4()
+                    .py_5()
+                    .child(img(self.icon.clone()).size(px(34.)))
+                    .child(
+                        colx()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("XENEON EDGE"),
+                            )
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Dashboard LCD")),
+                    ),
+            )
+            .child(nav)
+            .child(div().flex_1().min_h_0())
+            .child(
+                colx()
+                    .gap_2()
+                    .p_4()
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .size(px(9.))
+                                    .rounded_full()
+                                    .bg(rgb(if on {
+                                        0x4dd07a
+                                    } else if self.on == Some(false) {
+                                        0xffaf85
+                                    } else {
+                                        MUTED
+                                    })),
+                            )
+                            .child(label(match self.on {
+                                Some(true) => "Display on",
+                                Some(false) => "Standby",
+                                None => "Unknown",
+                            })),
+                    )
+                    .child(
+                        row().gap_2()
+                            .child(btn("refresh", "Refresh", false, cx, |s, _| {
+                                s.do_action(Action::Read)
+                            }))
+                            .child(btn(
+                                "power",
+                                if on { "Standby" } else { "Wake" },
+                                false,
+                                cx,
+                                move |s, _| s.do_action(Action::Power(!on)),
+                            )),
+                    ),
+            )
+    }
+
+    fn topbar(&self, cx: &mut Context<Self>) -> Div {
+        let l = &self.layout;
+        row()
+            .flex_none()
+            .h(px(56.))
+            .justify_between()
+            .px_5()
+            .bg(rgb(SIDEBAR))
+            .border_b_1()
+            .border_color(rgb(0x0a0a0a))
+            .child(heading(TABS[self.tab.min(TABS.len() - 1)]))
+            .child(
+                row().gap_2().child(btn(
+                    "edge-toggle",
+                    if l.show { "Widgets on Edge: On" } else { "Widgets on Edge: Off" },
+                    l.show,
+                    cx,
+                    |s, _| {
+                        s.layout.show = !s.layout.show;
+                        s.save();
+                        s.sync_edge();
+                        s.msg = if s.layout.show {
+                            "Widget display started".into()
+                        } else {
+                            "Widget display stopped".into()
+                        };
+                    },
+                )),
+            )
     }
 }
+
 impl Render for Panel {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.show {
             w.activate_window();
             self.show = false;
         }
-        let mut nav = row().gap_2();
-        for (i, name) in ["Display", "Color", "Profiles", "Dashboard"]
-            .into_iter()
-            .enumerate()
-        {
-            nav = nav.child(btn(("tab", i), name, self.page == i, cx, move |s, _| {
-                s.page = i
-            }));
-        }
-        let on = self.on == Some(true);
-        let header = row()
-            .justify_between()
-            .child(
-                row()
-                    .child(img(self.icon.clone()).size(px(38.)))
-                    .child(heading("XENEON EDGE")),
-            )
-            .child(nav)
-            .child(
-                row()
-                    .child(btn("refresh", "Refresh", false, cx, |s, _| {
-                        s.do_action(Action::Read)
-                    }))
-                    .child(btn(
-                        "power",
-                        if on { "Standby" } else { "Wake" },
-                        false,
-                        cx,
-                        move |s, _| s.do_action(Action::Power(!on)),
-                    )),
-            );
-        if self.dashboard || (self.page == 3 && w.is_fullscreen()) {
-            return col()
-                .size_full()
-                .bg(rgb(BG))
-                .text_color(rgb(0xf4f7fb))
-                .text_base()
-                .p_6()
-                .justify_center()
-                .child(self.dash(w, cx))
-                .into_any_element();
-        }
-        let content = match self.page {
-            2 => self.profiles(cx),
-            3 => self.dash(w, cx),
-            0 if self.on == Some(true) => {
-                let mut quick = row().child(heading("Quick profiles").flex_1());
-                for (i, name) in NAMES.into_iter().enumerate() {
-                    let p = self.cfg.profiles[i];
-                    quick = quick.child(btn(
-                        ("quick", i),
-                        if p.is_some() {
-                            name.to_string()
-                        } else {
-                            format!("+ {name}")
-                        },
-                        p.is_some() && p == self.saved,
-                        cx,
-                        move |s, _| {
-                            if p.is_some() {
-                                s.do_action(Action::Profile(i))
-                            } else {
-                                s.page = 2
-                            }
-                        },
-                    ));
-                }
-                col().gap_5().child(self.picture(cx)).child(card().child(quick).child(label("Create profiles in Profiles. Selecting a saved profile applies it immediately.")))
-            }
-            _ => self.picture(cx),
+        let content = match self.tab {
+            0 => self.widgets(w, cx),
+            1 => self.screen_setup(cx),
+            2 => self.picture(cx),
+            3 => self.picture(cx),
+            _ => self.profiles(cx),
         };
-        col()
+        div()
+            .id("root")
+            .flex()
             .size_full()
-            .bg(rgb(BG))
-            .text_color(rgb(0xf4f7fb))
-            .text_base()
-            .p_6()
-            .gap_5()
-            .child(header)
+            .bg(rgb(MAIN))
+            .text_color(rgb(TEXT))
+            .text_sm()
+            .child(self.sidebar(cx))
             .child(
                 div()
-                    .id("body")
+                    .flex()
+                    .flex_col()
                     .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(content),
+                    .min_w_0()
+                    .child(self.topbar(cx))
+                    .child(
+                        div()
+                            .id("body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .p_5()
+                            .child(content),
+                    )
+                    .child(
+                        row()
+                            .flex_none()
+                            .h(px(32.))
+                            .justify_between()
+                            .px_5()
+                            .bg(rgb(SIDEBAR))
+                            .child(label(self.msg.clone()).text_color(rgb(
+                                if self.on.is_none() && !self.busy {
+                                    0xffaf85
+                                } else {
+                                    MUTED
+                                },
+                            )))
+                            .child(label(if self.tray.is_some() {
+                                "DDC/CI  ·  Tray active"
+                            } else {
+                                "DDC/CI"
+                            })),
+                    ),
             )
-            .child(
-                row()
-                    .justify_between()
-                    .child(label(self.msg.clone()).text_color(rgb(
-                        if self.on.is_none() && !self.busy {
-                            0xffaf85
-                        } else {
-                            MINT
-                        },
-                    )))
-                    .child(label(if self.tray.is_some() {
-                        "DDC/CI   /   Tray active"
-                    } else {
-                        "DDC/CI"
-                    })),
-            )
+            .on_key_down(cx.listener(|s, e: &KeyDownEvent, _, cx| {
+                if s.editing.is_none() {
+                    return;
+                }
+                let k = &e.keystroke;
+                if k.modifiers.control || k.modifiers.platform || k.modifiers.alt {
+                    return;
+                }
+                match k.key.as_str() {
+                    "backspace" => {
+                        s.edit_backspace();
+                        cx.notify();
+                        return;
+                    }
+                    "escape" | "enter" => {
+                        s.editing = None;
+                        s.save();
+                        s.sync_edge();
+                        cx.notify();
+                        return;
+                    }
+                    _ => {}
+                }
+                if let Some(t) = &k.key_char
+                    && !t.is_empty()
+                    && t.chars().all(|c| !c.is_control())
+                {
+                    s.edit_push(t);
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
                 if let Some(i) = s.drag {
                     if e.pressed_button != Some(MouseButton::Left) {
@@ -489,6 +1295,5 @@ impl Render for Panel {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| s.release(e.position.x, cx)),
             )
-            .into_any_element()
     }
 }
