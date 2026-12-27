@@ -1,0 +1,54 @@
+#!/usr/bin/bash
+set -eu
+cd "$(dirname "$0")"
+cargo build --release --locked
+bin="$HOME/.local/bin/xeneonlinux"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+desktop="$data/applications/xeneonlinux.desktop"
+theme="$data/icons/hicolor"
+install -Dm644 assets/xeneonlinux.svg "$theme/scalable/apps/xeneonlinux.svg"
+install -Dm644 assets/xeneonlinux.png "$theme/128x128/apps/xeneonlinux.png"
+if command -v rsvg-convert >/dev/null; then
+    for size in 16 22 24 32 48 64 96 256 512; do
+        dir="$theme/${size}x${size}/apps"
+        mkdir -p "$dir"
+        rsvg-convert -w "$size" assets/xeneonlinux.svg -o "$dir/xeneonlinux.png"
+    done
+fi
+mkdir -p "$(dirname "$bin")" "$(dirname "$desktop")"
+install -m755 target/release/xeneonlinux "$bin.new"
+mv "$bin.new" "$bin"
+cat > "$desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=XeneonLinux
+Comment=Control the Corsair XENEON EDGE
+Exec="$bin"
+Icon=xeneonlinux
+StartupWMClass=xeneonlinux
+Terminal=false
+Categories=Utility;
+Keywords=Corsair;Xeneon;iCUE;Monitor;
+Actions=Dashboard;Toggle;
+
+[Desktop Action Dashboard]
+Name=Open Dashboard
+Exec="$bin" dashboard
+
+[Desktop Action Toggle]
+Name=Toggle Power
+Exec="$bin" toggle
+DESKTOP
+# Upgrade the old launcher only when it belongs to this installation.
+legacy="$data/applications/edge-control.desktop"
+if [[ -f "$legacy" ]] && grep -Fxq 'Name=Edge Control' "$legacy" && grep -Fxq "Exec=\"$HOME/.local/bin/edge-control\"" "$legacy"; then
+    ln -sfnT xeneonlinux "$HOME/.local/bin/edge-control"
+    rm "$legacy"
+fi
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+if [[ -f "$config/edge-control/settings.json" && ! -e "$config/xeneonlinux/settings.json" ]]; then
+    install -Dm600 "$config/edge-control/settings.json" "$config/xeneonlinux/settings.json"
+fi
+if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -qtf "$theme"; fi
+if command -v update-desktop-database >/dev/null; then update-desktop-database "$data/applications"; fi
+if command -v kbuildsycoca6 >/dev/null; then kbuildsycoca6; fi

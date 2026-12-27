@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>XeneonLinux</title>
+  <defs>
+    <linearGradient id="enamel" gradientUnits="userSpaceOnUse" x1="46" y1="10" x2="79" y2="106">
+      <stop stop-color="#d4fff0"/><stop offset=".26" stop-color="#79ffe0"/>
+      <stop offset=".60" stop-color="#33e3dd"/><stop offset="1" stop-color="#40baff"/>
+    </linearGradient>
+    <linearGradient id="depth" x2="0" y2="1">
+      <stop stop-color="#1197ac"/><stop offset="1" stop-color="#273c96"/>
+    </linearGradient>
+    <linearGradient id="shine" x2=".3" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#96f9ff"/>
+    </linearGradient>
+  </defs>
+  <!-- Sloped spine, clipped corners and a continuous ink edge. -->
+  <path fill="#0a1a38" stroke="#0a1a38" stroke-width="7" stroke-linejoin="round"
+        d="M42 10H111L118 16 114 34H46L43 46H94L101 52 97 70H40L37 82H99L107 89 103 109 94 118H27L16 107 10 99 25 25Z"/>
+  <path fill="url(#depth)" d="M111 10L118 16 114 34H53L46 28ZM94 46L101 52 97 70H47L40 64ZM99 82L107 89 103 109 94 118H27L10 99Z"/>
+  <path fill="#1972bc" d="M46 28H107L114 34H53ZM40 64H90L97 70H47Z"/>
+  <path fill="#344fd0" d="M20 109H86L94 118H27Z"/>
+  <path fill="#487df2" d="M86 109L95 100 103 109 94 118Z"/>
+  <path fill="#0e8db1" d="M107 28L111 10 118 16 114 34Z"/>
+  <path fill="#1362b4" d="M90 64L94 46 101 52 97 70Z"/>
+  <path fill="url(#enamel)" d="M42 10H111L107 28H46L43 46H94L90 64H40L37 82H99L95 100 86 109H20L10 99 25 25Z"/>
+  <path fill="url(#shine)" d="M42 10H111L108 13H43L28 27 13 98 20 109 10 99 25 25ZM43 46H94L91 49H42ZM37 82H99L96 85H36Z"/>
+  <path fill="#087caf" opacity=".5" d="M20 109L22 105H84L92 98 95 100 86 109Z"/>
+</svg>
