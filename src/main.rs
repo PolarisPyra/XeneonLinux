@@ -99,6 +99,7 @@ enum Action {
     Reset,
     Profile(usize),
     Show,
+    Quit,
 }
 #[derive(Debug)]
 struct Tray(Sender<Action>);
@@ -116,16 +117,7 @@ impl ksni::Tray for Tray {
         let _ = self.0.send(Action::Show);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-        [
-            ("Open Xeneon Edge", Action::Show),
-            ("Wake", Action::Power(true)),
-            ("Standby", Action::Power(false)),
-            ("Day", Action::Profile(0)),
-            ("Night", Action::Profile(1)),
-            ("Gaming", Action::Profile(2)),
-        ]
-        .into_iter()
-        .map(|(label, a)| {
+        let item = |label: &str, a: Action| -> ksni::MenuItem<Self> {
             ksni::menu::StandardItem {
                 label: label.into(),
                 activate: Box::new(move |t: &mut Self| {
@@ -134,8 +126,17 @@ impl ksni::Tray for Tray {
                 ..Default::default()
             }
             .into()
-        })
-        .collect()
+        };
+        vec![
+            item("Open Xeneon Edge", Action::Show),
+            item("Wake", Action::Power(true)),
+            item("Standby", Action::Power(false)),
+            item("Day", Action::Profile(0)),
+            item("Night", Action::Profile(1)),
+            item("Gaming", Action::Profile(2)),
+            ksni::MenuItem::Separator,
+            item("Quit Xeneon Edge", Action::Quit),
+        ]
     }
 }
 type Response = device::Result<Option<Picture>>;
@@ -662,11 +663,15 @@ impl Panel {
                             s.show = true;
                             need = true;
                         }
-                        if !s.busy
-                            && let Ok(a) = s.actions.try_recv()
-                        {
-                            s.do_action(a);
-                            need = true;
+                        if let Ok(a) = s.actions.try_recv() {
+                            if matches!(a, Action::Quit) {
+                                s.quit(cx);
+                                return;
+                            }
+                            if !s.busy {
+                                s.do_action(a);
+                                need = true;
+                            }
                         }
                         while let Ok((target, path)) = s.pick_rx.try_recv() {
                             if path.is_empty() {
@@ -879,6 +884,15 @@ impl Panel {
             self.busy = false;
             self.msg = "Display worker stopped".into();
         }
+    }
+    /// Quit the control window and the Edge widget display, cleaning up the
+    /// runtime PID files so a fresh launch starts cleanly.
+    fn quit(&mut self, cx: &mut Context<Self>) {
+        stop_edge();
+        let cache = live::cache_dir();
+        let _ = fs::remove_file(cache.join("edge.pid"));
+        let _ = fs::remove_file(main_pid_path());
+        cx.quit();
     }
     /// Write the current widget layout into the configuration file.
     fn save(&mut self) {
