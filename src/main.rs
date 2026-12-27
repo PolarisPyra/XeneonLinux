@@ -283,6 +283,7 @@ pub(crate) fn toggle_play_optimistic(state: &State) {
 
 /// Update the volume bar right away while the command reaches the mixer.
 pub(crate) fn set_volume_optimistic(state: &State, app: Option<u32>, percent: u32) {
+    let percent = percent.min(100);
     if let Ok(mut s) = state.lock() {
         let mut live = (*s.live).clone();
         match app {

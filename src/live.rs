@@ -462,7 +462,7 @@ fn volume_worker(rx: Receiver<(Option<u32>, u32)>) {
             }
         }
         for (app, percent) in pending {
-            let p = format!("{}%", percent.min(150));
+            let p = format!("{}%", percent.min(100));
             let mut cmd = match app {
                 Some(i) => {
                     let mut c = Command::new("pactl");

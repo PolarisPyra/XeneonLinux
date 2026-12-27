@@ -903,11 +903,14 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .into_any_element()
 }
 
+/// Highest volume a fader reaches, in percent.
+pub const FADER_MAX: f32 = 100.;
+
 /// Volume percentage at pointer height `y` on a vertical fader whose travel
 /// spans `height` from `top` (top is 100%, bottom is 0%).
 pub fn fader_percent(top: f32, height: f32, y: f32) -> u32 {
     let fraction = ((top + height - y) / height.max(1.)).clamp(0., 1.);
-    (fraction * 100.).round() as u32
+    (fraction * FADER_MAX).round() as u32
 }
 
 /// Apply a pointer position on a fader track to its channel's volume.
@@ -956,7 +959,7 @@ fn fader_scroll(
         return;
     }
     // Finger up (negative y) raises the volume.
-    let step = -dy / height.max(60.) * 100.;
+    let step = -dy / height.max(60.) * FADER_MAX;
     let current = {
         let Ok(s) = state.lock() else { return };
         match app {
@@ -967,7 +970,7 @@ fn fader_scroll(
             },
         }
     };
-    let next = (current as f32 + step).round().clamp(0., 150.) as u32;
+    let next = (current as f32 + step).round().clamp(0., FADER_MAX) as u32;
     if next == current {
         return;
     }
@@ -976,8 +979,34 @@ fn fader_scroll(
     window.refresh();
 }
 
-/// Paint one detailed vertical fader: recessed slot, accent fill, tick marks and
-/// a fader cap on the `fraction` (0..=1) line.
+/// Fader cap height in Edge pixels.
+fn fader_cap_height(compact: bool) -> f32 {
+    if compact { 26. } else { 34. }
+}
+
+/// Lighten (positive) or darken (negative) a colour, keeping its alpha.
+pub(crate) fn tint(color: Rgba, amount: f32) -> Rgba {
+    if amount >= 0. {
+        Rgba {
+            r: color.r + (1. - color.r) * amount,
+            g: color.g + (1. - color.g) * amount,
+            b: color.b + (1. - color.b) * amount,
+            a: color.a,
+        }
+    } else {
+        let k = 1. + amount;
+        Rgba {
+            r: color.r * k,
+            g: color.g * k,
+            b: color.b * k,
+            a: color.a,
+        }
+    }
+}
+
+/// Paint one VST-style neumorphic fader: a softly bevelled recessed groove with
+/// an engraved scale, a glowing accent level fill and a raised gradient cap
+/// with a centre line, on top of a drop shadow.
 fn paint_fader(
     b: Bounds<Pixels>,
     fraction: f32,
@@ -989,92 +1018,187 @@ fn paint_fader(
 ) {
     let unit = |v: f32| px(v * scale);
     let cx = b.center().x;
-    let cap_h = unit(if compact { 18. } else { 24. });
-    let track_w = unit(if compact { 14. } else { 20. });
+    let cap_h = unit(fader_cap_height(compact));
+    let cap_w = unit(if compact { 46. } else { 64. });
+    let track_w = unit(if compact { 14. } else { 22. });
     let travel = (b.size.height - cap_h).max(px(1.));
     let track = Bounds::new(
         point(cx - track_w / 2., b.origin.y + cap_h / 2.),
         size(track_w, travel),
     );
     let text = theme.text;
-    // Recessed slot.
-    win.paint_quad(fill(track, rgba((text << 8) | 0x24)).corner_radii(track_w / 2.));
-    // Tick marks beside the slot: one per 5%, longer at each quarter.
-    for i in 0..=20 {
-        let f = i as f32 / 20.;
+    let accent = Rgba {
+        a: 0.96,
+        ..rgb(theme.accent)
+    };
+    let radius = track_w / 2.;
+
+    // Raised rim below the groove gives the inset a soft lower-right highlight.
+    let bevel = Bounds::new(
+        point(
+            track.origin.x - unit(1.),
+            track.origin.y - unit(1.) + unit(1.4),
+        ),
+        size(track_w + unit(2.), travel + unit(2.)),
+    );
+    win.paint_quad(fill(bevel, rgba((text << 8) | 0x16)).corner_radii(radius + unit(1.)));
+
+    // Recessed groove: dark top fading into the surface, then inset shadows.
+    win.paint_quad(
+        fill(
+            track,
+            linear_gradient(
+                180.,
+                linear_color_stop(rgba(0x000000cc), 0.),
+                linear_color_stop(rgba((text << 8) | 0x10), 1.),
+            ),
+        )
+        .corner_radii(radius),
+    );
+    win.paint_inset_shadows(
+        track,
+        Corners::all(radius),
+        &[
+            BoxShadow::new(unit(0.), unit(3.), rgba(0x000000e0).into())
+                .blur_radius(unit(5.))
+                .inset(),
+            BoxShadow::new(unit(0.), unit(-1.), rgba(0xffffff2e).into())
+                .blur_radius(unit(2.))
+                .inset(),
+        ],
+    );
+
+    // Engraved scale ticks left of the groove: one per 5%, longer at each quarter.
+    for step in 0..=20 {
+        let percent = step as f32 * 5.;
+        let f = percent / FADER_MAX;
         let y = track.origin.y + travel * (1. - f);
-        let major = i % 5 == 0;
+        let major = step % 5 == 0;
         let len = unit(if major {
-            if compact { 8. } else { 12. }
+            if compact { 9. } else { 13. }
         } else if compact {
             4.
         } else {
             6.
         });
-        let mut p = PathBuilder::stroke(unit(if major { 1.8 } else { 1.2 }));
-        p.move_to(point(track.origin.x - len, y));
-        p.line_to(point(track.origin.x, y));
-        p.move_to(point(track.origin.x + track_w, y));
-        p.line_to(point(track.origin.x + track_w + len, y));
-        if let Ok(path) = p.build() {
-            win.paint_path(path, rgba((text << 8) | if major { 0x99 } else { 0x55 }));
+        let x0 = track.origin.x - unit(2.);
+        let mut dark = PathBuilder::stroke(unit(if major { 1.8 } else { 1.2 }));
+        dark.move_to(point(x0 - len, y));
+        dark.line_to(point(x0, y));
+        if let Ok(path) = dark.build() {
+            win.paint_path(path, rgba(0x000000cc));
+        }
+        let mut light = PathBuilder::stroke(unit(if major { 1.1 } else { 0.7 }));
+        light.move_to(point(x0 - len + unit(0.8), y + unit(1.)));
+        light.line_to(point(x0 + unit(0.4), y + unit(1.)));
+        if let Ok(path) = light.build() {
+            win.paint_path(path, rgba((text << 8) | if major { 0x5c } else { 0x30 }));
         }
     }
-    // Filled part from the bottom up to the cap.
+
+    // Filled part from the cap down to the bottom, with a soft accent glow.
     let cap_y = track.origin.y + travel * (1. - fraction.clamp(0., 1.));
     let fill_h = track.origin.y + track.size.height - cap_y;
-    let fill_color = if muted {
-        rgba((text << 8) | 0x44)
-    } else {
-        Rgba {
-            a: 0.92,
-            ..rgb(theme.accent)
-        }
-    };
+    let fill_w = track_w - unit(if compact { 4. } else { 6. });
+    let fill_bounds = Bounds::new(
+        point(track.center().x - fill_w / 2., cap_y),
+        size(fill_w, fill_h),
+    );
     if fill_h > px(0.5) {
-        let radius = px((f32::from(fill_h) / 2.)
-            .min(f32::from(track_w) / 2.)
-            .max(0.));
+        let fill_r = px((f32::from(fill_h) / 2.).min(f32::from(fill_w) / 2.).max(0.));
+        let (top, bottom) = if muted {
+            (rgba((text << 8) | 0x5c), rgba((text << 8) | 0x24))
+        } else {
+            (tint(accent, 0.28), tint(accent, -0.22))
+        };
+        if !muted {
+            win.paint_drop_shadows(
+                fill_bounds,
+                Corners::all(fill_r),
+                &[
+                    BoxShadow::new(px(0.), px(0.), Rgba { a: 0.32, ..accent }.into())
+                        .blur_radius(unit(10.)),
+                ],
+            );
+        }
         win.paint_quad(
             fill(
-                Bounds::new(point(track.origin.x, cap_y), size(track_w, fill_h)),
-                fill_color,
+                fill_bounds,
+                linear_gradient(
+                    180.,
+                    linear_color_stop(top, 0.),
+                    linear_color_stop(bottom, 1.),
+                ),
             )
-            .corner_radii(radius),
+            .corner_radii(fill_r),
         );
     }
-    // Fader cap with grip ribs.
-    let cap_w = unit(if compact { 44. } else { 58. });
+
+    // Fader cap: cast shadow, gradient body, top highlight and a centre line.
     let cap = Bounds::new(
         point(cx - cap_w / 2., cap_y - cap_h / 2.),
         size(cap_w, cap_h),
     );
-    let cap_color = if muted {
-        rgba((text << 8) | 0x66)
+    let cap_r = unit(if compact { 8. } else { 10. });
+    win.paint_drop_shadows(
+        cap,
+        Corners::all(cap_r),
+        &[
+            BoxShadow::new(px(0.), unit(5.), rgba(0x000000cc).into()).blur_radius(unit(10.)),
+            BoxShadow::new(px(0.), unit(1.5), rgba(0x000000e0).into()).blur_radius(unit(2.)),
+        ],
+    );
+    let (cap_top, cap_bottom) = if muted {
+        (rgba((text << 8) | 0x58), rgba((text << 8) | 0x22))
     } else {
-        rgb(theme.accent)
+        (tint(accent, 0.42), tint(accent, -0.34))
     };
     win.paint_quad(
-        fill(cap, cap_color)
-            .corner_radii(cap_h / 2.)
-            .border_widths(unit(1.5))
-            .border_color(rgba(0x00000099)),
+        fill(
+            cap,
+            linear_gradient(
+                180.,
+                linear_color_stop(cap_top, 0.),
+                linear_color_stop(cap_bottom, 1.),
+            ),
+        )
+        .corner_radii(cap_r),
     );
-    let grip = if muted {
-        rgba((text << 8) | 0x99)
-    } else {
-        rgba(0x00000080)
-    };
-    for dy in [-0.2f32, 0., 0.2] {
-        let gy = cap.center().y + cap_h * dy;
-        let half = cap_w * 0.22;
-        let mut p = PathBuilder::stroke(unit(1.8));
-        p.move_to(point(cap.center().x - half, gy));
-        p.line_to(point(cap.center().x + half, gy));
-        if let Ok(path) = p.build() {
-            win.paint_path(path, grip);
-        }
-    }
+    win.paint_inset_shadows(
+        cap,
+        Corners::all(cap_r),
+        &[
+            BoxShadow::new(px(0.), unit(-1.5), rgba(0xffffff55).into())
+                .blur_radius(unit(2.))
+                .inset(),
+            BoxShadow::new(px(0.), unit(2.), rgba(0x00000066).into())
+                .blur_radius(unit(3.))
+                .inset(),
+        ],
+    );
+    // Centre groove line with a thin light edge under it.
+    let half = cap_w * 0.27;
+    let line_h = unit(if compact { 2. } else { 2.6 });
+    let line = Bounds::new(
+        point(cx - half, cap.center().y - line_h / 2.),
+        size(half * 2., line_h),
+    );
+    win.paint_quad(
+        fill(
+            line,
+            if muted {
+                rgba(0x00000080)
+            } else {
+                rgba(0x00000099)
+            },
+        )
+        .corner_radii(line_h / 2.),
+    );
+    let edge = Bounds::new(
+        point(cx - half, cap.center().y + line_h / 2.),
+        size(half * 2., unit(0.9)),
+    );
+    win.paint_quad(fill(edge, rgba(0xffffff4a)).corner_radii(unit(0.45)));
 }
 
 /// A mixer channel: the system output or one app's audio stream.
@@ -1084,6 +1208,68 @@ struct Channel {
     icon: String,
     volume: u32,
     muted: bool,
+}
+
+/// Round neumorphic button for the mixer: a softly raised surface, accented
+/// when `active`.
+fn mixer_button(
+    c: &Ctx,
+    id: String,
+    icon: Icon,
+    size: f32,
+    active: bool,
+    f: impl Fn() + 'static,
+) -> AnyElement {
+    let unit = |v: f32| c.px(v);
+    let text = c.theme.text;
+    let accent = Rgba {
+        a: 0.96,
+        ..rgb(c.theme.accent)
+    };
+    let bg = if active {
+        linear_gradient(
+            180.,
+            linear_color_stop(tint(accent, 0.34), 0.),
+            linear_color_stop(tint(accent, -0.30), 1.),
+        )
+    } else {
+        linear_gradient(
+            180.,
+            linear_color_stop(rgba((text << 8) | 0x30), 0.),
+            linear_color_stop(rgba((text << 8) | 0x0e), 1.),
+        )
+    };
+    let el = div()
+        .id(SharedString::from(id))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(unit(size))
+        .rounded_full()
+        .bg(bg)
+        .border_1()
+        .border_color(rgba((text << 8) | if active { 0x44 } else { 0x1c }))
+        .shadow(vec![
+            BoxShadow::new(px(0.), unit(size * 0.08), rgba(0x000000b8).into())
+                .blur_radius(unit(size * 0.16)),
+            BoxShadow::new(px(0.), unit(-size * 0.025), rgba(0xffffff26).into())
+                .blur_radius(unit(size * 0.06)),
+        ])
+        .child(icon.el(size * 0.46, if active { rgba(0x111113ff) } else { c.fg() }));
+    if c.interactive {
+        el.cursor_pointer()
+            .hover(|d| d.border_color(rgba((text << 8) | 0x55)))
+            .on_click(move |_, window, _| {
+                f();
+                // Redraw now rather than waiting for the next poll tick, so a tap
+                // is reflected in the same frame.
+                window.refresh();
+            })
+            .into_any_element()
+    } else {
+        el.into_any_element()
+    }
 }
 
 /// Interactive vertical fader track for one channel. Tapping sets the level at
@@ -1132,6 +1318,7 @@ fn fader_lane(
         .id(SharedString::from(format!("vfader-{}-{n}", w.id)))
         .relative()
         .flex_1()
+        .min_w_0()
         .h_full()
         .cursor_pointer()
         .child(
@@ -1181,7 +1368,8 @@ fn fader_lane(
         .into_any_element()
 }
 
-/// Channel strip: icon and name, percentage readout, fader, mute button.
+/// Channel strip: icon and name, percentage readout, full-height fader and a
+/// centred neumorphic mute button.
 fn channel_strip(
     w: &Widget,
     c: &Ctx,
@@ -1193,7 +1381,7 @@ fn channel_strip(
     let theme = c.theme;
     let fg = c.fg();
     let dim = c.dim();
-    let icon_sz = if compact { 24. } else { 34. };
+    let icon_sz = if compact { 22. } else { 28. };
     let name_text = if ch.name.is_empty() {
         "App".to_string()
     } else {
@@ -1208,27 +1396,33 @@ fn channel_strip(
         .el(icon_sz, if ch.muted { dim } else { c.accent() })
         .into_any_element(),
         Some(_) => match feeds::icon(&ch.icon) {
-            Some(p) => img(p).size(c.px(icon_sz * 0.92)).into_any_element(),
+            Some(p) => img(p).size(c.px(icon_sz)).into_any_element(),
             None => Icon::Music
                 .el(icon_sz, if ch.muted { dim } else { fg })
                 .into_any_element(),
         },
     };
-    let cap = if compact { 18. } else { 24. };
+    let cap = fader_cap_height(compact);
     let inset = c.px(cap / 2.);
-    let fraction = (ch.volume as f32 / 100.).clamp(0., 1.);
-    let scale_fs = if compact { 11. } else { 14. };
-    let lpad = (inset - c.px(scale_fs * 0.6)).max(px(0.));
+    let fraction = (ch.volume.min(FADER_MAX as u32) as f32 / FADER_MAX).clamp(0., 1.);
+    let scale_fs = if compact { 11. } else { 13. };
+    let label_w = if compact { 26. } else { 34. };
+    let label_pad = ((cap - scale_fs) / 2.).max(0.);
+    // Scale labels sit left of the groove; a matching spacer on the right keeps
+    // the groove, the percentage and the mute button on the strip's centre line.
     let labels = div()
+        .flex_none()
         .h_full()
+        .w(c.px(label_w))
         .flex()
         .flex_col()
         .justify_between()
         .items_end()
+        .pt(c.px(label_pad))
+        .pb(c.px(label_pad))
         .pr(c.px(4.))
-        .pt(lpad)
-        .pb(lpad)
         .text_size(c.px(scale_fs))
+        .line_height(relative(1.))
         .text_color(dim)
         .child("100")
         .child("75")
@@ -1242,10 +1436,11 @@ fn channel_strip(
         .flex()
         .gap(c.px(2.))
         .child(labels)
-        .child(fader_lane(w, c, ch, n, fraction, inset, compact));
+        .child(fader_lane(w, c, ch, n, fraction, inset, compact))
+        .child(div().flex_none().w(c.px(label_w)));
     let state_mute = c.state.clone();
     let app = ch.app;
-    let mute_btn = button(
+    let mute_btn = mixer_button(
         c,
         format!("vfmute-{}-{n}", w.id),
         if ch.muted {
@@ -1253,7 +1448,8 @@ fn channel_strip(
         } else {
             Icon::Volume
         },
-        if compact { 32. } else { 44. },
+        if compact { 34. } else { 46. },
+        ch.muted,
         move || {
             if let Some(state) = &state_mute {
                 crate::toggle_mute_optimistic(state, app);
@@ -1262,14 +1458,14 @@ fn channel_strip(
         },
     );
     let value = div()
-        .text_size(c.px(if compact { 19. } else { 28. }))
+        .text_size(c.px(if compact { 18. } else { 26. }))
         .font_weight(FontWeight::BOLD)
         .line_height(relative(1.))
         .text_color(if ch.muted { dim } else { c.accent() })
         .child(if ch.muted {
             "Muted".to_string()
         } else {
-            format!("{}%", ch.volume)
+            format!("{}%", ch.volume.min(FADER_MAX as u32))
         });
     let mut strip = div()
         .w(c.px(strip_w))
@@ -1277,47 +1473,38 @@ fn channel_strip(
         .flex()
         .flex_col()
         .items_center()
-        .gap(c.px(if compact { 6. } else { 10. }))
-        .p(c.px(if compact { 8. } else { 12. }))
-        .rounded(c.px(14.))
-        .bg(rgba((theme.text << 8) | 0x0d));
-    if compact {
-        strip = strip.child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(c.px(6.))
-                .child(icon_el)
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(c.px(16.))
-                        .text_color(if ch.muted { dim } else { fg })
-                        .child(name_text),
-                ),
-        );
-    } else {
-        strip = strip.child(
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(c.px(4.))
-                .child(icon_el)
-                .child(
-                    div()
-                        .w_full()
-                        .truncate()
-                        .text_center()
-                        .text_size(c.px(20.))
-                        .text_color(if ch.muted { dim } else { fg })
-                        .child(name_text),
-                ),
-        );
-    }
+        .gap(c.px(if compact { 6. } else { 8. }))
+        .px(c.px(if compact { 8. } else { 14. }))
+        .py(c.px(if compact { 8. } else { 10. }))
+        .rounded(c.px(18.))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(rgba((theme.text << 8) | 0x1e), 0.),
+            linear_color_stop(rgba((theme.text << 8) | 0x08), 1.),
+        ))
+        .border_1()
+        .border_color(rgba((theme.text << 8) | 0x14))
+        .shadow(vec![
+            BoxShadow::new(px(0.), c.px(8.), rgba(0x000000aa).into()).blur_radius(c.px(16.)),
+            BoxShadow::new(c.px(-2.), c.px(-2.), rgba(0xffffff12).into()).blur_radius(c.px(8.)),
+        ]);
+    strip = strip.child(
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(c.px(if compact { 5. } else { 8. }))
+            .child(icon_el)
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(c.px(if compact { 15. } else { 19. }))
+                    .text_color(if ch.muted { dim } else { fg })
+                    .child(name_text),
+            ),
+    );
     strip = strip.child(value).child(fader).child(mute_btn);
     strip.into_any_element()
 }
@@ -1327,12 +1514,12 @@ fn channel_strip(
 fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
     let l = c.live;
     let compact = tile.1 < 520.;
-    let pad = if compact { 16. } else { 24. };
-    let gap = if compact { 10. } else { 16. };
+    let pad = if compact { 12. } else { 16. };
+    let gap = if compact { 8. } else { 10. };
     let ctl = if compact {
-        38.
+        34.
     } else {
-        (tile.1 * 0.085).clamp(46., 60.)
+        (tile.1 * 0.072).clamp(42., 52.)
     };
     let (p1, p2, p3) = (l.player.clone(), l.player.clone(), l.player.clone());
     let has_media = !l.title.is_empty();
@@ -1347,11 +1534,12 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         format!("{} — {}", l.artist, l.album)
     };
     let state_play = c.state.clone();
-    let play_btn = button(
+    let play_btn = mixer_button(
         c,
         format!("vfplay-{}", w.id),
         if l.playing { Icon::Pause } else { Icon::Play },
         ctl,
+        l.playing,
         move || {
             if let Some(state) = &state_play {
                 crate::toggle_play_optimistic(state);
@@ -1359,87 +1547,114 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             crate::live::media(p2.clone(), "PlayPause");
         },
     );
-    let prev_btn = button(
+    let prev_btn = mixer_button(
         c,
         format!("vfprev-{}", w.id),
         Icon::Prev,
-        ctl * 0.78,
+        ctl * 0.8,
+        false,
         move || crate::live::media(p1.clone(), "Previous"),
     );
-    let next_btn = button(
+    let next_btn = mixer_button(
         c,
         format!("vfnext-{}", w.id),
         Icon::Next,
-        ctl * 0.78,
+        ctl * 0.8,
+        false,
         move || crate::live::media(p3.clone(), "Next"),
     );
-    let mut header = div()
-        .flex_none()
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(c.px(if compact { 8. } else { 12. }))
-        .child(Icon::Faders.el(if compact { 26. } else { 32. }, c.accent()))
-        .child(title(c, "Volume Mixer"))
-        .child(div().flex_1());
-    if !compact {
-        header = header.child(match l.art.clone() {
-            Some(p) => img(p)
-                .flex_none()
-                .size(c.px(52.))
-                .rounded(c.px(10.))
-                .object_fit(ObjectFit::Cover)
-                .into_any_element(),
-            None => div()
-                .flex_none()
-                .size(c.px(52.))
-                .rounded(c.px(10.))
-                .bg(c.faint())
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(Icon::Music.el(26., c.dim()))
-                .into_any_element(),
-        });
-    }
+    // Playback area: album art, now-playing text and transport, grouped on the
+    // right of the header.
+    let art = match l.art.clone() {
+        Some(p) => div()
+            .flex_none()
+            .size(c.px(if compact { 34. } else { 52. }))
+            .rounded(c.px(if compact { 8. } else { 12. }))
+            .overflow_hidden()
+            .shadow(vec![
+                BoxShadow::new(px(0.), c.px(3.), rgba(0x000000aa).into()).blur_radius(c.px(8.)),
+            ])
+            .child(image(p, true))
+            .into_any_element(),
+        None => div()
+            .flex_none()
+            .size(c.px(if compact { 34. } else { 52. }))
+            .rounded(c.px(if compact { 8. } else { 12. }))
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgba((c.theme.text << 8) | 0x22), 0.),
+                linear_color_stop(rgba((c.theme.text << 8) | 0x0a), 1.),
+            ))
+            .border_1()
+            .border_color(rgba((c.theme.text << 8) | 0x18))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::Music.el(if compact { 18. } else { 24. }, c.dim()))
+            .into_any_element(),
+    };
     let mut info = div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .items_end()
+        .items_start()
         .gap(c.px(2.))
         .child(
             div()
                 .w_full()
                 .truncate()
-                .text_right()
-                .text_size(c.px(if compact { 18. } else { 24. }))
+                .text_left()
+                .text_size(c.px(if compact { 17. } else { 24. }))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if has_media { c.fg() } else { c.dim() })
                 .child(now_title),
         );
-    if !compact && !now_artist.is_empty() {
+    if !now_artist.is_empty() {
         info = info.child(
             div()
                 .w_full()
                 .truncate()
-                .text_right()
-                .text_size(c.px(17.))
+                .text_left()
+                .text_size(c.px(if compact { 13. } else { 17. }))
                 .text_color(c.dim())
                 .child(now_artist),
         );
     }
-    header = header.child(info).child(
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(c.px(if compact { 8. } else { 12. }))
-            .child(prev_btn)
-            .child(play_btn)
-            .child(next_btn),
-    );
+    let area_w = if compact {
+        (tile.0 * 0.52).clamp(190., 380.)
+    } else {
+        (tile.0 * 0.5).clamp(320., 760.)
+    };
+    let playback = div()
+        .flex_none()
+        .w(c.px(area_w))
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap(c.px(if compact { 8. } else { 12. }))
+        .child(art)
+        .child(info)
+        .child(
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(c.px(if compact { 6. } else { 10. }))
+                .child(prev_btn)
+                .child(play_btn)
+                .child(next_btn),
+        );
+    let header = div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(c.px(if compact { 8. } else { 12. }))
+        .child(Icon::Faders.el(if compact { 24. } else { 30. }, c.accent()))
+        .child(title(c, "Volume Mixer"))
+        .child(div().flex_1())
+        .child(playback);
 
     let mut channels: Vec<Channel> = vec![Channel {
         app: None,
@@ -1459,7 +1674,7 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
     }
     let inner_w = tile.0 - 2. * pad;
     let bank_gap = if compact { 8. } else { 12. };
-    let strip_min = if compact { 178. } else { 172. };
+    let strip_min = if compact { 170. } else { 172. };
     let max_strip = if compact { 250. } else { 300. };
     let fit = (((inner_w + bank_gap) / (strip_min + bank_gap)).floor() as usize).max(1);
     let shown = channels.len().min(fit);
@@ -1488,6 +1703,14 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .items_center()
                 .justify_center()
                 .gap(c.px(2.))
+                .rounded(c.px(18.))
+                .bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgba((c.theme.text << 8) | 0x16), 0.),
+                    linear_color_stop(rgba((c.theme.text << 8) | 0x06), 1.),
+                ))
+                .border_1()
+                .border_color(rgba((c.theme.text << 8) | 0x10))
                 .child(
                     div()
                         .text_size(c.px(if compact { 18. } else { 24. }))
