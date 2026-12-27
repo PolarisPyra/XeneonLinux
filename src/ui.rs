@@ -768,7 +768,7 @@ impl Panel {
         let scale = pw / render::EDGE.0;
         let ph = render::EDGE.1 * scale;
         let page = self.wpage.min(l.pages.len().saturating_sub(1));
-        let live = self.state.lock().unwrap().live.clone();
+        let live = self.state.lock().map(|s| s.live.clone()).unwrap_or_default();
         let c = render::Ctx {
             live: &live,
             theme: l.theme,
@@ -806,7 +806,9 @@ impl Panel {
             if l.pages.len() == 1 { "" } else { "s" }
         )));
 
-        // Screen preview with edit overlays
+        // Screen preview with edit overlays. The canvas records the preview bounds
+        // so drags can be translated into grid slots.
+        let preview = self.preview.clone();
         let mut screen = div()
             .relative()
             .flex_none()
@@ -816,7 +818,15 @@ impl Panel {
             .overflow_hidden()
             .border_1()
             .border_color(rgb(0x000000))
-            .child(render::screen(l, page, &c));
+            .child(render::screen(l, page, &c))
+            .child(
+                // Anchored explicitly so its bounds match the preview above it.
+                canvas(move |b, _, _| preview.set(b), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            );
         if let Some(kind) = self.adding {
             for slot in 0..widgets::SLOTS {
                 let fits = l
@@ -863,6 +873,8 @@ impl Panel {
                 let wid = widget.id;
                 let (x, y, fw, fh) = render::rect(widget.slot, widget.size, l.portrait);
                 let selected = self.sel == Some(wid);
+                let slot = widget.slot;
+                let dragging = self.moving == Some(wid);
                 screen = screen.child(
                     div()
                         .id(("wslot", wid))
@@ -872,12 +884,51 @@ impl Panel {
                         .w(relative(fw))
                         .h(relative(fh))
                         .when(selected, |d| d.border_2().border_color(rgb(YELLOW)))
+                        .when(dragging, |d| d.bg(rgba(0xebe81a1a)))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.select(Some(wid));
-                            cx.notify();
-                        })),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, _, cx| {
+                                s.select(Some(wid));
+                                s.moving = Some(wid);
+                                s.move_target = Some(slot);
+                                cx.notify();
+                            }),
+                        ),
                 );
+            }
+            // While dragging, highlight every slot the widget can move to.
+            if let Some(id) = self.moving
+                && let Some(w) = p.widgets.iter().find(|w| w.id == id)
+            {
+                let mut anchors: Vec<usize> = (0..widgets::SLOTS)
+                    .map(|slot| widgets::Page::clamp_slot(slot, w.size))
+                    .filter(|a| p.fits(*a, w.size, Some(id)))
+                    .collect();
+                anchors.sort_unstable();
+                anchors.dedup();
+                for anchor in anchors {
+                    let (x, y, fw, fh) = render::rect(anchor, w.size, l.portrait);
+                    let target = self.move_target == Some(anchor);
+                    screen = screen.child(
+                        div()
+                            .absolute()
+                            .left(relative(x))
+                            .top(relative(y))
+                            .w(relative(fw))
+                            .h(relative(fh))
+                            .when(target, |d| {
+                                d.border_2()
+                                    .border_color(rgb(YELLOW))
+                                    .bg(rgba(0xebe81a33))
+                            })
+                            .when(!target, |d| {
+                                d.border_1()
+                                    .border_color(rgba(0xebe81a88))
+                                    .bg(rgba(0xebe81a14))
+                            }),
+                    );
+                }
             }
         }
 
@@ -905,8 +956,10 @@ impl Panel {
             }
             left = left.child(remove);
         }
-        left = left.child(if l.show {
-            label("The widget screen is running on the Edge. Click a widget to configure it.")
+        left = left.child(if self.moving.is_some() {
+            label("Drop the widget on a highlighted slot to move it.")
+        } else if l.show {
+            label("Click a widget to configure it, or drag it to another slot.")
         } else {
             row()
                 .justify_between()
@@ -1066,23 +1119,23 @@ impl Panel {
                     })),
             );
 
+        let touch_msg = if self.touch_found {
+            "Taps on the widget screen act as clicks, using the output rotation from KDE."
+        } else {
+            "While the touchscreen is missing from Linux, taps on the Edge cannot be read."
+        };
         let touch = card()
             .child(heading("Touchscreen"))
-            .child(div().text_color(rgb(TEXT)).child(touch::diagnose()))
-            .child(label(if self.touch.is_some() {
-                "Taps on the widget screen act as clicks, using the output rotation from KDE."
-            } else {
-                "While the touchscreen is missing from Linux, taps on the Edge cannot be read."
-            }))
+            .child(div().text_color(rgb(TEXT)).child(self.touch_status.clone()))
+            .child(label(touch_msg))
             .child(
                 row()
                     .gap_2()
                     .child(btn("touch-rescan", "Check again", false, cx, |s, _| {
-                        s.touch = touch::discover();
-                        s.msg = match &s.touch {
-                            Some(d) => format!("Touchscreen: {}", d.name),
-                            None => "No Edge touchscreen found".into(),
-                        };
+                        if let Ok(mut state) = s.state.lock() {
+                            state.check_touch = true;
+                        }
+                        s.msg = "Checking for the touchscreen…".into();
                     })),
             );
 
@@ -1318,6 +1371,8 @@ impl Render for Panel {
                     }
                     "escape" | "enter" => {
                         s.editing = None;
+                        s.edit_pending = false;
+                        s.edit_at = None;
                         s.save();
                         s.sync_edge();
                         cx.notify();
@@ -1334,6 +1389,20 @@ impl Render for Panel {
                 }
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if s.moving.is_some() {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        s.moving = None;
+                        s.move_target = None;
+                        cx.notify();
+                        return;
+                    }
+                    let target = s.preview_slot(e.position);
+                    if target != s.move_target {
+                        s.move_target = target;
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Some(i) = s.drag {
                     if e.pressed_button != Some(MouseButton::Left) {
                         s.drag = None;
@@ -1349,11 +1418,25 @@ impl Render for Panel {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|s, e: &MouseUpEvent, _, cx| s.release(e.position.x, cx)),
+                cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                    s.release(e.position.x, cx);
+                    if s.moving.is_some() {
+                        s.move_target = s.preview_slot(e.position);
+                        s.drop_widget();
+                        cx.notify();
+                    }
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|s, e: &MouseUpEvent, _, cx| s.release(e.position.x, cx)),
+                cx.listener(|s, e: &MouseUpEvent, _, cx| {
+                    s.release(e.position.x, cx);
+                    if s.moving.is_some() {
+                        s.moving = None;
+                        s.move_target = None;
+                        cx.notify();
+                    }
+                }),
             )
     }
 }

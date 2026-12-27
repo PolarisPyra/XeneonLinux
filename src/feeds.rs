@@ -386,8 +386,18 @@ pub fn open_url(url: &str) {
     crate::live::spawn("xdg-open", &[&url]);
 }
 
-/// Image files in a gallery folder, sorted by name.
+type GalleryCache = HashMap<String, (Option<std::time::SystemTime>, Vec<PathBuf>)>;
+
+/// Image files in a gallery folder, sorted by name, cached per folder mtime.
 pub fn gallery(dir: &str) -> Vec<PathBuf> {
+    static CACHE: OnceLock<Mutex<GalleryCache>> = OnceLock::new();
+    let stamp = fs::metadata(dir).and_then(|m| m.modified()).ok();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some((cached_stamp, files)) = cache.lock().unwrap().get(dir)
+        && *cached_stamp == stamp
+    {
+        return files.clone();
+    }
     let mut v: Vec<PathBuf> = fs::read_dir(dir)
         .map(|r| {
             r.flatten()
@@ -402,6 +412,7 @@ pub fn gallery(dir: &str) -> Vec<PathBuf> {
         })
         .unwrap_or_default();
     v.sort();
+    cache.lock().unwrap().insert(dir.to_string(), (stamp, v.clone()));
     v
 }
 

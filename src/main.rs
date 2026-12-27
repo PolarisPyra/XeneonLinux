@@ -152,8 +152,16 @@ fn run(a: Action) -> Response {
 /// Data shared between the sampler thread and the UI.
 #[derive(Default)]
 struct Shared {
-    live: Live,
+    live: Arc<Live>,
     locked: bool,
+    /// Bumped whenever `live`, `locked` or the touch diagnostics change, so the
+    /// UI only redraws when there is something new to show.
+    version: u64,
+    /// Cached result of `touch::diagnose()`; probing input devices is slow and
+    /// must never run on the UI thread.
+    touch_status: String,
+    touch_found: bool,
+    check_touch: bool,
 }
 type State = Arc<Mutex<Shared>>;
 
@@ -167,10 +175,37 @@ fn sampler(state: State) {
                 &["show-session", "self", "-p", "LockedHint", "--value"],
             ) == "yes";
             if let Ok(mut s) = state.lock() {
-                s.live = live.clone();
+                s.live = Arc::new(live.clone());
                 s.locked = locked;
+                s.version = s.version.wrapping_add(1);
             }
             thread::sleep(Duration::from_millis(1500));
+        }
+    });
+}
+
+/// Watches for the Edge touchscreen in the background and caches the result.
+fn touch_monitor(state: State) {
+    thread::spawn(move || {
+        let mut last = Instant::now() - Duration::from_secs(60);
+        loop {
+            let requested = state
+                .lock()
+                .map(|mut s| std::mem::take(&mut s.check_touch))
+                .unwrap_or(false);
+            if requested || last.elapsed() >= Duration::from_secs(5) {
+                last = Instant::now();
+                let found = touch::discover().is_some();
+                let status = touch::diagnose();
+                if let Ok(mut s) = state.lock()
+                    && (s.touch_status != status || s.touch_found != found)
+                {
+                    s.touch_status = status;
+                    s.touch_found = found;
+                    s.version = s.version.wrapping_add(1);
+                }
+            }
+            thread::sleep(Duration::from_millis(250));
         }
     });
 }
@@ -226,7 +261,19 @@ struct Panel {
     cfg: Config,
     layout: Layout,
     state: State,
-    touch: Option<touch::Device>,
+    touch_found: bool,
+    touch_status: String,
+    seen_version: u64,
+    last_minute: u32,
+    last_second: u32,
+    /// Pending debounce for text edits: saved once typing pauses.
+    edit_pending: bool,
+    edit_at: Option<Instant>,
+    /// Preview bounds, set by the screen preview canvas each frame.
+    preview: Rc<Cell<Bounds<Pixels>>>,
+    /// Widget being dragged to a new slot, and the slot under the pointer.
+    moving: Option<u64>,
+    move_target: Option<usize>,
     tab: usize,
     wpage: usize,
     sel: Option<u64>,
@@ -271,13 +318,15 @@ impl Panel {
         let (pick_tx, pick_rx) = channel();
         let state: State = Arc::new(Mutex::new(Shared::default()));
         sampler(state.clone());
+        touch_monitor(state.clone());
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(250))
+                    .timer(Duration::from_millis(100))
                     .await;
                 if this
                     .update(cx, |s, cx| {
+                        let mut need = false;
                         while let Ok(reply) = s.rx.try_recv() {
                             let result = match reply {
                                 Reply::Power(result) => {
@@ -308,7 +357,7 @@ impl Panel {
                                             s.msg = e;
                                         }
                                     }
-                                    cx.notify();
+                                    need = true;
                                     continue;
                                 }
                                 Reply::Done(result) => result,
@@ -332,14 +381,14 @@ impl Panel {
                                                 if !s.busy {
                                                     s.on = Some(true);
                                                     s.msg = "Display updated".into();
-                                                    cx.notify();
+                                                    need = true;
                                                 }
                                             }
                                             Err(e) => {
                                                 if !s.busy {
                                                     s.saved = None;
                                                     s.msg = e;
-                                                    cx.notify();
+                                                    need = true;
                                                 }
                                             }
                                         }
@@ -386,13 +435,13 @@ impl Panel {
                                     s.msg = e;
                                 }
                             }
-                            cx.notify();
+                            need = true;
                         }
                         if !s.busy
                             && let Ok(a) = s.actions.try_recv()
                         {
                             s.do_action(a);
-                            cx.notify();
+                            need = true;
                         }
                         while let Ok((target, path)) = s.pick_rx.try_recv() {
                             if path.is_empty() {
@@ -412,22 +461,57 @@ impl Panel {
                                 PickTarget::Wallpaper => s.layout.wallpaper = path,
                             }
                             s.save();
-                            cx.notify();
+                            need = true;
                         }
-                        s.now = Local::now();
+                        // Flush a paused text edit once typing settles.
+                        if s.edit_pending
+                            && s.edit_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
+                        {
+                            s.edit_pending = false;
+                            s.edit_at = None;
+                            s.save();
+                            s.sync_edge();
+                            need = true;
+                        }
                         s.ticks = s.ticks.wrapping_add(1);
                         // Keep the Edge widget screen running while it is enabled.
-                        if s.ticks % 8 == 0 && s.layout.show && !edge_alive() {
+                        if s.ticks % 10 == 0 && s.layout.show && !edge_alive() {
                             start_edge();
                         }
-                        let locked = s.state.lock().map(|v| v.locked).unwrap_or(false);
+                        let (version, locked, touch_status, touch_found) = s
+                            .state
+                            .lock()
+                            .map(|v| (v.version, v.locked, v.touch_status.clone(), v.touch_found))
+                            .unwrap_or((0, false, String::new(), false));
+                        if version != s.seen_version {
+                            s.seen_version = version;
+                            s.touch_status = touch_status;
+                            s.touch_found = touch_found;
+                            need = true;
+                        }
+                        let now = Local::now();
+                        let minute = now.minute();
+                        let second = now.second();
+                        s.now = now;
+                        if minute != s.last_minute {
+                            s.last_minute = minute;
+                            s.last_second = second;
+                            need = true;
+                        } else if second != s.last_second {
+                            s.last_second = second;
+                            if s.clock_seconds() {
+                                need = true;
+                            }
+                        }
                         if !s.busy && !s.syncing && s.drag.is_none() {
                             if s.cfg.lock && locked && s.on == Some(true) && !s.auto_off {
                                 s.auto_off = true;
                                 s.do_action(Action::Power(false));
+                                need = true;
                             } else if s.auto_off && !locked {
                                 s.auto_off = false;
                                 s.do_action(Action::Power(true));
+                                need = true;
                             } else if s.cfg.schedule
                                 && s.on == Some(true)
                                 && s.saved == Some(s.draft)
@@ -437,10 +521,13 @@ impl Panel {
                                 if Some(slot) != s.last_slot {
                                     s.last_slot = Some(slot);
                                     s.do_action(Action::Profile(slot));
+                                    need = true;
                                 }
                             }
                         }
-                        cx.notify();
+                        if need {
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -456,7 +543,16 @@ impl Panel {
             cfg,
             layout,
             state,
-            touch: touch::discover(),
+            touch_found: false,
+            touch_status: String::new(),
+            seen_version: 0,
+            last_minute: 0,
+            last_second: 0,
+            edit_pending: false,
+            edit_at: None,
+            preview: Rc::new(Cell::new(Bounds::default())),
+            moving: None,
+            move_target: None,
             tab: 0,
             wpage: 0,
             sel: None,
@@ -643,8 +739,78 @@ impl Panel {
         self.editing_changed();
     }
     fn editing_changed(&mut self) {
-        self.save();
-        self.sync_edge();
+        // Typing can arrive many times a second; the tick loop flushes once it pauses.
+        self.edit_pending = true;
+        self.edit_at = Some(Instant::now());
+    }
+    /// Whether any configured widget draws a clock with a seconds indicator.
+    fn clock_seconds(&self) -> bool {
+        let is_clock = |k: Kind| {
+            matches!(k, Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock)
+        };
+        self.layout
+            .pages
+            .iter()
+            .flat_map(|p| p.widgets.iter())
+            .any(|w| is_clock(w.kind) && w.settings.seconds)
+    }
+    /// Move the dragged widget to the slot under the pointer, if that spot fits.
+    fn drop_widget(&mut self) {
+        let Some(id) = self.moving.take() else {
+            self.move_target = None;
+            return;
+        };
+        let target = self.move_target.take();
+        let Some(slot) = target else { return };
+        let page_idx = self.wpage.min(self.layout.pages.len().saturating_sub(1));
+        let Some(page) = self.layout.pages.get(page_idx) else {
+            return;
+        };
+        let Some(w) = page.widgets.iter().find(|w| w.id == id) else {
+            return;
+        };
+        if w.slot == slot {
+            return;
+        }
+        if page.fits(slot, w.size, Some(id)) {
+            if let Some(w) = self.layout.pages[page_idx]
+                .widgets
+                .iter_mut()
+                .find(|w| w.id == id)
+            {
+                w.slot = slot;
+            }
+            self.save();
+            self.sync_edge();
+            self.msg = "Widget moved".into();
+        } else {
+            self.msg = "That spot is already taken".into();
+        }
+    }
+    /// Slot under the pointer inside the page preview.
+    fn preview_slot(&self, position: Point<Pixels>) -> Option<usize> {
+        let b = self.preview.get();
+        if b.size.width <= px(0.) || b.size.height <= px(0.) {
+            return None;
+        }
+        let fx = (position.x - b.origin.x) / b.size.width;
+        let fy = (position.y - b.origin.y) / b.size.height;
+        if !(0. ..=1.).contains(&fx) || !(0. ..=1.).contains(&fy) {
+            return None;
+        }
+        let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
+        let page_ref = self.layout.pages.get(page)?;
+        let id = self.moving?;
+        let size = page_ref.widgets.iter().find(|w| w.id == id)?.size;
+        let raw = if self.layout.portrait {
+            ((fy * widgets::SLOTS as f32).floor() as usize).min(widgets::SLOTS - 1)
+        } else {
+            let col = ((fx * widgets::COLS as f32).floor() as usize).min(widgets::COLS - 1);
+            let row = ((fy * widgets::ROWS as f32).floor() as usize).min(widgets::ROWS - 1);
+            col * widgets::ROWS + row
+        };
+        let anchor = widgets::Page::clamp_slot(raw, size);
+        page_ref.fits(anchor, size, Some(id)).then_some(anchor)
     }
     fn widget(&self, id: u64) -> Option<&Widget> {
         let (p, i) = self.layout.find(id)?;
@@ -654,6 +820,8 @@ impl Panel {
         self.sel = id;
         self.adding = None;
         self.editing = None;
+        self.moving = None;
+        self.move_target = None;
     }
     fn browse(&mut self, target: PickTarget, title: &'static str, dir: bool) {
         let tx = self.pick_tx.clone();
@@ -709,7 +877,9 @@ struct EdgeApp {
     state: State,
     layout: Arc<Mutex<Layout>>,
     page: usize,
-    ticks: u64,
+    seen_version: u64,
+    last_minute: u32,
+    last_second: u32,
     taps: Receiver<touch::Tap>,
     handle: AnyWindowHandle,
     rotation: Arc<AtomicU8>,
@@ -736,32 +906,67 @@ impl EdgeApp {
                 }
             });
         }
+        let mut cfg_mtime: Option<std::time::SystemTime> = None;
+        let mut cfg_checked = Instant::now() - Duration::from_secs(5);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(120))
+                    .timer(Duration::from_millis(100))
                     .await;
                 let alive = this.update(cx, |v, cx| {
-                    let cfg = Config::load();
-                    if !cfg.layout.show {
-                        let _ = fs::remove_file(live::cache_dir().join("edge.pid"));
-                        cx.quit();
-                        return false;
-                    }
                     let mut refresh = false;
-                    {
-                        let mut l = v.layout.lock().unwrap();
-                        if *l != cfg.layout {
-                            *l = cfg.layout;
-                            refresh = true;
+                    // Reload the layout only when settings.json actually changed.
+                    if cfg_checked.elapsed() >= Duration::from_millis(400) {
+                        cfg_checked = Instant::now();
+                        let m = fs::metadata(path()).and_then(|m| m.modified()).ok();
+                        if m != cfg_mtime {
+                            cfg_mtime = m;
+                            let cfg = Config::load();
+                            if !cfg.layout.show {
+                                let _ = fs::remove_file(live::cache_dir().join("edge.pid"));
+                                cx.quit();
+                                return false;
+                            }
+                            let mut l = v.layout.lock().unwrap();
+                            if *l != cfg.layout {
+                                *l = cfg.layout;
+                                refresh = true;
+                            }
                         }
                     }
                     if v.page_at.elapsed() >= Duration::from_secs(15) {
                         let n = v.layout.lock().unwrap().pages.len().max(1);
-                        v.page = (v.page + 1) % n;
+                        if n > 1 {
+                            v.page = (v.page + 1) % n;
+                            refresh = true;
+                        }
                         v.page_at = Instant::now();
+                    }
+                    let (version, live) = v
+                        .state
+                        .lock()
+                        .map(|s| (s.version, s.live.clone()))
+                        .unwrap_or_default();
+                    if version != v.seen_version {
+                        v.seen_version = version;
                         refresh = true;
                     }
+                    let now = Local::now();
+                    let minute = now.minute();
+                    let second = now.second();
+                    if minute != v.last_minute {
+                        v.last_minute = minute;
+                        v.last_second = second;
+                        if v.has_clock() {
+                            refresh = true;
+                        }
+                    } else if second != v.last_second {
+                        v.last_second = second;
+                        if v.clock_seconds() {
+                            refresh = true;
+                        }
+                    }
+                    let _ = live;
                     // Turn Edge touchscreen taps into clicks on this surface.
                     while let Ok(tap) = v.taps.try_recv() {
                         let recent_pointer = v
@@ -820,10 +1025,6 @@ impl EdgeApp {
                             refresh = true;
                         }
                     }
-                    v.ticks += 1;
-                    if v.ticks % 4 == 0 {
-                        refresh = true;
-                    }
                     if refresh {
                         cx.notify();
                     }
@@ -839,7 +1040,9 @@ impl EdgeApp {
             state,
             layout,
             page: 0,
-            ticks: 0,
+            seen_version: 0,
+            last_minute: 0,
+            last_second: 0,
             taps,
             handle,
             rotation,
@@ -848,10 +1051,30 @@ impl EdgeApp {
         }
     }
 }
+impl EdgeApp {
+    fn any_clock(&self, seconds_only: bool) -> bool {
+        let l = self.layout.lock().unwrap();
+        l.pages
+            .iter()
+            .flat_map(|p| p.widgets.iter())
+            .any(|w| {
+                matches!(
+                    w.kind,
+                    Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock
+                ) && (!seconds_only || w.settings.seconds)
+            })
+    }
+    fn has_clock(&self) -> bool {
+        self.any_clock(false)
+    }
+    fn clock_seconds(&self) -> bool {
+        self.any_clock(true)
+    }
+}
 impl Render for EdgeApp {
     fn render(&mut self, w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let layout = self.layout.lock().unwrap().clone();
-        let live = self.state.lock().unwrap().live.clone();
+        let live = self.state.lock().map(|s| s.live.clone()).unwrap_or_default();
         let (sw, sh) = render::screen_size(layout.portrait);
         let vp = w.viewport_size();
         let scale = (f32::from(vp.width) / sw)
@@ -893,6 +1116,7 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
         display_id: id,
         app_id: Some("xeneonlinux-display".into()),
         focus: false,
+        inactive_frame_interval: None,
         kind: WindowKind::LayerShell(gpui::layer_shell::LayerShellOptions {
             namespace: "xeneonlinux".into(),
             layer: gpui::layer_shell::Layer::Top,
@@ -917,6 +1141,7 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
                 window_bounds: Some(WindowBounds::Fullscreen(b)),
                 display_id: id,
                 app_id: Some("xeneonlinux-display".into()),
+                inactive_frame_interval: None,
                 ..Default::default()
             };
             cx.update(|cx| {
@@ -1067,6 +1292,10 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 app_id: Some("xeneonlinux".into()),
                 window_min_size: Some(size(px(980.), px(640.))),
+                // Rendering is event-driven, so there is no idle cost to letting
+                // scrolls and hovers paint at the full refresh rate even before the
+                // window manager marks the window active.
+                inactive_frame_interval: None,
                 ..Default::default()
             },
             |w, cx| {

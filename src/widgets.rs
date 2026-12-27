@@ -309,13 +309,17 @@ impl Page {
     pub fn fits_for(&self, kind: Kind) -> bool {
         (0..SLOTS).any(|s| self.fits(s, kind.default_size(), None))
     }
-    /// Find an anchor for a resized widget, preferring its current slot.
-    pub fn anchor_for(&self, current: usize, size: Size, except: Option<u64>) -> Option<usize> {
+    /// Anchor nearest to `slot` for a widget of `size`, clamped into the grid.
+    pub fn clamp_slot(slot: usize, size: Size) -> usize {
         let (w, h) = size.cells();
         // Shift the anchor back so a widget near the right/bottom edge can still grow.
-        let col = (current / ROWS).min(COLS - w);
-        let row = (current % ROWS).min(ROWS - h);
-        let preferred = col * ROWS + row;
+        let col = (slot / ROWS).min(COLS - w);
+        let row = (slot % ROWS).min(ROWS - h);
+        col * ROWS + row
+    }
+    /// Find an anchor for a resized widget, preferring its current slot.
+    pub fn anchor_for(&self, current: usize, size: Size, except: Option<u64>) -> Option<usize> {
+        let preferred = Self::clamp_slot(current, size);
         std::iter::once(preferred)
             .chain(0..SLOTS)
             .find(|s| self.fits(*s, size, except))
@@ -374,6 +378,20 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clamp() {
+        // S keeps its cell.
+        assert_eq!(Page::clamp_slot(0, Size::S), 0);
+        assert_eq!(Page::clamp_slot(5, Size::S), 5);
+        // M is a full-height column, so it always anchors on the top row.
+        assert_eq!(Page::clamp_slot(1, Size::M), 0);
+        assert_eq!(Page::clamp_slot(5, Size::M), 4);
+        // L is two columns wide, so column 2 falls back to column 1.
+        assert_eq!(Page::clamp_slot(4, Size::L), 2);
+        assert_eq!(Page::clamp_slot(1, Size::L), 0);
+        // XL fills the page.
+        assert_eq!(Page::clamp_slot(5, Size::XL), 0);
+    }
     #[test]
     fn grid() {
         assert_eq!(cells(0, Size::S), Some(vec![0]));
