@@ -4,6 +4,7 @@ mod icons;
 mod live;
 mod render;
 mod slider;
+mod touch;
 mod ui;
 mod widgets;
 
@@ -21,7 +22,11 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     rc::Rc,
-    sync::{Arc, Mutex, mpsc::*},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+        mpsc::*,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -219,7 +224,11 @@ fn start_edge() {
     // unit named after the desktop file; a long-lived child would keep that unit
     // active and make the launcher refuse to start the app again.
     let mut detached = false;
-    if Command::new("systemd-run").arg("--version").output().is_ok() {
+    if Command::new("systemd-run")
+        .arg("--version")
+        .output()
+        .is_ok()
+    {
         // The previous unit can still be stopping; give it a moment to go away
         // instead of falling back to a child in this process's unit.
         for attempt in 0..4 {
@@ -279,7 +288,11 @@ fn main_pid_path() -> PathBuf {
 /// PID of a running control window process, if any. The widget display process
 /// runs the same binary with the `edge` argument and is not a control window.
 fn running_window_pid() -> Option<u32> {
-    let pid: u32 = fs::read_to_string(main_pid_path()).ok()?.trim().parse().ok()?;
+    let pid: u32 = fs::read_to_string(main_pid_path())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
     if pid == std::process::id() {
         return None;
     }
@@ -523,7 +536,8 @@ impl Panel {
                         }
                         // Flush a paused text edit once typing settles.
                         if s.edit_pending
-                            && s.edit_at.is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
+                            && s.edit_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_millis(350))
                         {
                             s.edit_pending = false;
                             s.edit_at = None;
@@ -595,9 +609,7 @@ impl Panel {
         let cached = Cached::load();
         let cfg = Config::load();
         let layout = cfg.layout.clone();
-        let layout_page = layout
-            .active_page
-            .min(layout.pages.len().saturating_sub(1));
+        let layout_page = layout.active_page.min(layout.pages.len().saturating_sub(1));
         let mut panel = Self {
             cfg,
             layout,
@@ -802,9 +814,8 @@ impl Panel {
     }
     /// Whether any configured widget draws a clock with a seconds indicator.
     fn clock_seconds(&self) -> bool {
-        let is_clock = |k: Kind| {
-            matches!(k, Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock)
-        };
+        let is_clock =
+            |k: Kind| matches!(k, Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock);
         self.layout
             .pages
             .iter()
@@ -927,6 +938,56 @@ fn edge_display(cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
         let (long, short) = (w.max(h), w.min(h));
         (long / short - 2560. / 720.).abs() < 0.06
     })
+}
+
+/// Forward touchscreen contacts into GPUI's native touch gesture pipeline for
+/// the Edge widget window. GPUI recognises taps and dispatches them as clicks.
+async fn pump_touch(
+    rx: async_channel::Receiver<touch::Event>,
+    rotation: Arc<AtomicU8>,
+    cx: &mut AsyncWindowContext,
+) {
+    let mut filter = touch::TapFilter::default();
+    while let Ok(event) = rx.recv().await {
+        let rot = touch::Rotation::from_code(rotation.load(Ordering::Relaxed));
+        let result = cx.update(|window, cx| {
+            let size = window.viewport_size();
+            let Some(mapped) =
+                filter.feed(event, rot, f32::from(size.width), f32::from(size.height))
+            else {
+                return;
+            };
+            let phase = match mapped.phase {
+                touch::Phase::Started => TouchPhase::Started,
+                touch::Phase::Moved => TouchPhase::Moved,
+                touch::Phase::Ended => TouchPhase::Ended,
+                touch::Phase::Cancelled => TouchPhase::Cancelled,
+            };
+            let input = PlatformInput::Touch(TouchEvent {
+                id: TouchId(mapped.id),
+                phase,
+                position: point(px(mapped.x), px(mapped.y)),
+                predicted_position: None,
+                force: None,
+            });
+            window.dispatch_event(input, cx);
+        });
+        if result.is_err() {
+            break;
+        }
+    }
+}
+
+/// Start the touch pump for an Edge window.
+fn attach_touch(window: &Window, cx: &mut App, app: &Entity<EdgeApp>) {
+    let rx = touch::events();
+    let rotation = touch::rotation_watcher();
+    app.update(cx, |_, cx| {
+        cx.spawn_in(window, async move |_, cx| {
+            pump_touch(rx, rotation, cx).await;
+        })
+        .detach();
+    });
 }
 
 /// Full-window widget surface shown on the Xeneon Edge.
@@ -1061,15 +1122,12 @@ impl EdgeApp {
 impl EdgeApp {
     fn any_clock(&self, seconds_only: bool) -> bool {
         let l = self.layout.lock().unwrap();
-        l.pages
-            .iter()
-            .flat_map(|p| p.widgets.iter())
-            .any(|w| {
-                matches!(
-                    w.kind,
-                    Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock
-                ) && (!seconds_only || w.settings.seconds)
-            })
+        l.pages.iter().flat_map(|p| p.widgets.iter()).any(|w| {
+            matches!(
+                w.kind,
+                Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock
+            ) && (!seconds_only || w.settings.seconds)
+        })
     }
     fn has_clock(&self) -> bool {
         self.any_clock(false)
@@ -1081,15 +1139,17 @@ impl EdgeApp {
 impl Render for EdgeApp {
     fn render(&mut self, w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let layout = self.layout.lock().unwrap().clone();
-        let live = self.state.lock().map(|s| s.live.clone()).unwrap_or_default();
+        let live = self
+            .state
+            .lock()
+            .map(|s| s.live.clone())
+            .unwrap_or_default();
         let (sw, sh) = render::screen_size(layout.portrait);
         let vp = w.viewport_size();
         let scale = (f32::from(vp.width) / sw)
             .min(f32::from(vp.height) / sh)
             .max(0.01);
-        let page = layout
-            .active_page
-            .min(layout.pages.len().saturating_sub(1));
+        let page = layout.active_page.min(layout.pages.len().saturating_sub(1));
         let c = render::Ctx {
             live: &live,
             theme: layout.theme,
@@ -1097,9 +1157,7 @@ impl Render for EdgeApp {
             interactive: true,
             now: Local::now(),
         };
-        div()
-            .size_full()
-            .child(render::screen(&layout, page, &c))
+        div().size_full().child(render::screen(&layout, page, &c))
     }
 }
 
@@ -1132,7 +1190,9 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
     let task = cx.open_window(opts, move |w, cx| {
         w.set_window_title("Xeneon Edge Display");
         let handle = w.window_handle();
-        cx.new(move |cx| EdgeApp::new(cx, s1, l1, handle))
+        let app = cx.new(move |cx| EdgeApp::new(cx, s1, l1, handle));
+        attach_touch(w, cx, &app);
+        app
     });
     cx.spawn(async move |cx| {
         if let Err(e) = task.await {
@@ -1148,7 +1208,9 @@ fn open_edge(cx: &mut App, state: State, layout: Arc<Mutex<Layout>>) {
                 cx.open_window(opts, move |w, cx| {
                     w.set_window_title("Xeneon Edge Display");
                     let handle = w.window_handle();
-                    cx.new(move |cx| EdgeApp::new(cx, state, layout, handle))
+                    let app = cx.new(move |cx| EdgeApp::new(cx, state, layout, handle));
+                    attach_touch(w, cx, &app);
+                    app
                 })
                 .detach_and_log_err(cx);
             });
@@ -1299,7 +1361,10 @@ fn main() {
     }
     // SAFETY: installing a handler that only flips an atomic flag.
     unsafe {
-        libc::signal(libc::SIGUSR1, on_show_signal as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGUSR1,
+            on_show_signal as *const () as libc::sighandler_t,
+        );
     }
     let pidfile = main_pid_path();
     if let Some(dir) = pidfile.parent() {

@@ -412,7 +412,10 @@ pub fn gallery(dir: &str) -> Vec<PathBuf> {
         })
         .unwrap_or_default();
     v.sort();
-    cache.lock().unwrap().insert(dir.to_string(), (stamp, v.clone()));
+    cache
+        .lock()
+        .unwrap()
+        .insert(dir.to_string(), (stamp, v.clone()));
     v
 }
 

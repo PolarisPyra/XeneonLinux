@@ -75,4 +75,12 @@ The Edge's own system monitors, weather and web-based widgets (iCUE's HTML widge
 
 The display process picks the monitor whose aspect ratio matches 2560:720. On Wayland it uses layer shell; on X11 it falls back to a fullscreen window.
 
+## Touchscreen
+
+The XENEON EDGE's 5-point touchscreen is a separate USB device from the display: a standard HID multi-touch digitizer (`27c0:0859`, "wch.cn TouchScreen") which Linux drives with its built-in `hid-multitouch` driver. No vendor driver or firmware change is needed.
+
+GPUI's Linux backends do not subscribe to Wayland `wl_touch` events, so the Edge widget display reads the touchscreen's multi-touch evdev device directly and forwards each contact into GPUI's own touch gesture pipeline on the main thread. GPUI recognises taps and dispatches them as clicks to the widgets, so media buttons, volume bars, app launchers, iFrame/YouTube shortcuts and everything else respond to touch. Touches are mapped through the Edge output's rotation from KDE.
+
+While the widget display is running it takes an exclusive grab (`EVIOCGRAB`) of the touchscreen, so the compositor does not also act on the same fingers; the grab is released when the widget display stops. A small pixel deadband absorbs finger drift so ordinary taps are not mistaken for drags, while real drags still start scrolling. All contacts reported by the panel (15 hardware slots, 5 simultaneous fingers) are decoded; GPUI's tap recogniser handles one active finger at a time.
+
 No firmware updates, undocumented vendor commands or input switching. The monitor advertises generic ports that may not exist on the device.

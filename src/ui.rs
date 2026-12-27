@@ -768,7 +768,11 @@ impl Panel {
         let scale = pw / render::EDGE.0;
         let ph = render::EDGE.1 * scale;
         let page = self.wpage.min(l.pages.len().saturating_sub(1));
-        let live = self.state.lock().map(|s| s.live.clone()).unwrap_or_default();
+        let live = self
+            .state
+            .lock()
+            .map(|s| s.live.clone())
+            .unwrap_or_default();
         let c = render::Ctx {
             live: &live,
             theme: l.theme,
@@ -922,9 +926,7 @@ impl Panel {
                             .w(relative(fw))
                             .h(relative(fh))
                             .when(target, |d| {
-                                d.border_2()
-                                    .border_color(rgb(YELLOW))
-                                    .bg(rgba(0xebe81a33))
+                                d.border_2().border_color(rgb(YELLOW)).bg(rgba(0xebe81a33))
                             })
                             .when(!target, |d| {
                                 d.border_1()

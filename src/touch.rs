@@ -1,0 +1,781 @@
+//! Touchscreen input for the XENEON EDGE.
+//!
+//! The Edge's 5-point touch panel is a standard USB HID multi-touch digitizer
+//! (WCH `27c0:0859`), which the kernel's `hid-multitouch` driver exposes as an
+//! evdev multitouch device. GPUI's Linux backends do not subscribe to Wayland
+//! touch events, so the widget display reads the evdev reports directly and
+//! forwards them into GPUI's own touch gesture pipeline on the main thread.
+//! GPUI then recognises taps and dispatches them as clicks to the widgets.
+
+use serde_json::Value;
+use std::{
+    fs,
+    io::{self, Read},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+
+const EV_SYN: u16 = 0;
+const EV_ABS: u16 = 3;
+const SYN_REPORT: u16 = 0;
+const SYN_DROPPED: u16 = 3;
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_POSITION_Y: u16 = 0x36;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+const MAX_SLOTS: usize = 16;
+/// `INPUT_PROP_DIRECT` is property 1, which is bit 1 of the sysfs bitmask.
+const PROP_DIRECT: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Started,
+    Moved,
+    Ended,
+    Cancelled,
+}
+
+/// A touch position in fractions of the panel's native orientation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Event {
+    pub id: u64,
+    pub phase: Phase,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AbsInfo {
+    value: i32,
+    minimum: i32,
+    maximum: i32,
+    fuzz: i32,
+    flat: i32,
+    resolution: i32,
+}
+
+const fn ioc_read(ty: u8, nr: u8, size: usize) -> u64 {
+    (2u64 << 30) | ((size as u64) << 16) | ((ty as u64) << 8) | nr as u64
+}
+fn eviocgabs(abs: u16) -> u64 {
+    ioc_read(b'E', 0x40 + abs as u8, std::mem::size_of::<AbsInfo>())
+}
+
+fn axis_range(fd: i32, code: u16) -> Option<(i32, i32)> {
+    let mut info = AbsInfo::default();
+    // SAFETY: `info` is a correctly sized buffer for EVIOCGABS.
+    let rc = unsafe { libc::ioctl(fd, eviocgabs(code) as libc::c_ulong, &mut info) };
+    (rc == 0 && info.maximum > info.minimum).then_some((info.minimum, info.maximum))
+}
+
+fn read_hex(path: &Path) -> Option<u128> {
+    let text = fs::read_to_string(path).ok()?;
+    u128::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+}
+
+#[derive(Clone, Debug)]
+struct Device {
+    path: PathBuf,
+    name: String,
+    vendor: u16,
+    product: u16,
+    score: u32,
+}
+
+impl Device {
+    fn describe(&self) -> String {
+        format!(
+            "{} ({:04x}:{:04x}) at {}",
+            self.name,
+            self.vendor,
+            self.product,
+            self.path.display()
+        )
+    }
+}
+
+/// Find the touchscreen: a direct multi-touch panel (not a touchpad or mouse).
+fn discover() -> Option<Device> {
+    let entries = fs::read_dir("/sys/class/input").ok()?;
+    let mut best: Option<Device> = None;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(event_name) = file_name.to_str() else {
+            continue;
+        };
+        if !event_name.starts_with("event") {
+            continue;
+        }
+        let sys = entry.path().join("device");
+        let Some(props) = read_hex(&sys.join("properties")) else {
+            continue;
+        };
+        if (props >> PROP_DIRECT) & 1 == 0 {
+            continue;
+        }
+        let Some(abs) = read_hex(&sys.join("capabilities/abs")) else {
+            continue;
+        };
+        let has_abs = |bit: u32| (abs >> bit) & 1 != 0;
+        if !has_abs(u32::from(ABS_MT_POSITION_X)) || !has_abs(u32::from(ABS_MT_POSITION_Y)) {
+            continue;
+        }
+        let name = fs::read_to_string(sys.join("name"))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let lower = name.to_lowercase();
+        let vendor = read_hex(&sys.join("id/vendor")).unwrap_or(0) as u16;
+        let product = read_hex(&sys.join("id/product")).unwrap_or(0) as u16;
+        let mut score = 0;
+        if has_abs(u32::from(ABS_MT_SLOT)) && has_abs(u32::from(ABS_MT_TRACKING_ID)) {
+            score += 2; // protocol B multi-touch
+        }
+        if lower.contains("touch") {
+            score += 2;
+        }
+        if lower.contains("touchscreen") || lower.contains("touch screen") {
+            score += 2;
+        }
+        if lower.contains("xeneon") || lower.contains("corsair") {
+            score += 4;
+        }
+        if lower.contains("wch") || vendor == 0x27c0 {
+            score += 3;
+        }
+        let device = Device {
+            path: PathBuf::from("/dev/input").join(event_name),
+            name,
+            vendor,
+            product,
+            score,
+        };
+        if best
+            .as_ref()
+            .is_none_or(|current| device.score > current.score)
+        {
+            best = Some(device);
+        }
+    }
+    best
+}
+
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    tracking: Option<i32>,
+    x: Option<i32>,
+    y: Option<i32>,
+    emitted: Option<(i32, i32)>,
+    starting: bool,
+    ending: bool,
+}
+
+/// Decodes Linux evdev protocol-B multi-touch frames into per-contact events.
+pub struct Decoder {
+    slots: [Slot; MAX_SLOTS],
+    current: usize,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+}
+
+impl Decoder {
+    fn new(min_x: i32, max_x: i32, min_y: i32, max_y: i32) -> Self {
+        Self {
+            slots: [Slot::default(); MAX_SLOTS],
+            current: 0,
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+        }
+    }
+
+    fn normalize(&self, x: i32, y: i32) -> (f32, f32) {
+        let nx = (x - self.min_x) as f32 / (self.max_x - self.min_x).max(1) as f32;
+        let ny = (y - self.min_y) as f32 / (self.max_y - self.min_y).max(1) as f32;
+        (nx.clamp(0., 1.), ny.clamp(0., 1.))
+    }
+
+    fn make(&self, id: i32, phase: Phase, x: i32, y: i32) -> Event {
+        let (nx, ny) = self.normalize(x, y);
+        Event {
+            id: id as u64,
+            phase,
+            x: nx,
+            y: ny,
+        }
+    }
+
+    /// Feed one evdev event. Returns zero or more touch events completed on a
+    /// frame boundary.
+    fn feed(&mut self, kind: u16, code: u16, value: i32) -> Vec<Event> {
+        match (kind, code) {
+            (EV_ABS, ABS_MT_SLOT) => {
+                self.current = value.clamp(0, MAX_SLOTS as i32 - 1) as usize;
+                Vec::new()
+            }
+            (EV_ABS, ABS_MT_TRACKING_ID) => {
+                let slot = &mut self.slots[self.current];
+                if value >= 0 {
+                    if slot.tracking.is_none() {
+                        slot.tracking = Some(value);
+                        slot.starting = true;
+                        slot.ending = false;
+                        slot.emitted = None;
+                    }
+                } else if slot.tracking.is_some() {
+                    slot.ending = true;
+                }
+                Vec::new()
+            }
+            (EV_ABS, ABS_MT_POSITION_X) => {
+                self.slots[self.current].x = Some(value);
+                Vec::new()
+            }
+            (EV_ABS, ABS_MT_POSITION_Y) => {
+                self.slots[self.current].y = Some(value);
+                Vec::new()
+            }
+            (EV_SYN, SYN_REPORT) => self.flush(),
+            (EV_SYN, SYN_DROPPED) => self.cancel_all(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn flush(&mut self) -> Vec<Event> {
+        // Collect raw coordinates first so the slots borrow ends before
+        // normalising.
+        let mut raw: Vec<(i32, Phase, i32, i32)> = Vec::new();
+        for slot in &mut self.slots {
+            if slot.ending {
+                if let Some(id) = slot.tracking.take() {
+                    let pos = slot
+                        .x
+                        .zip(slot.y)
+                        .or(slot.emitted)
+                        .or(Some((slot.x.unwrap_or(0), slot.y.unwrap_or(0))));
+                    if let Some((x, y)) = pos {
+                        raw.push((id, Phase::Ended, x, y));
+                    }
+                }
+                *slot = Slot::default();
+                continue;
+            }
+            if slot.starting {
+                if let (Some(id), Some(x), Some(y)) = (slot.tracking, slot.x, slot.y) {
+                    raw.push((id, Phase::Started, x, y));
+                    slot.starting = false;
+                    slot.emitted = Some((x, y));
+                }
+                continue;
+            }
+            if let (Some(id), Some(x), Some(y)) = (slot.tracking, slot.x, slot.y)
+                && slot.emitted != Some((x, y))
+            {
+                raw.push((id, Phase::Moved, x, y));
+                slot.emitted = Some((x, y));
+            }
+        }
+        raw.into_iter()
+            .map(|(id, phase, x, y)| self.make(id, phase, x, y))
+            .collect()
+    }
+
+    fn cancel_all(&mut self) -> Vec<Event> {
+        let mut raw = Vec::new();
+        for slot in &mut self.slots {
+            if let Some(id) = slot.tracking.take() {
+                let pos = slot
+                    .x
+                    .zip(slot.y)
+                    .or(slot.emitted)
+                    .unwrap_or((self.min_x, self.min_y));
+                raw.push((id, Phase::Cancelled, pos.0, pos.1));
+            }
+            *slot = Slot::default();
+        }
+        raw.into_iter()
+            .map(|(id, phase, x, y)| self.make(id, phase, x, y))
+            .collect()
+    }
+}
+
+fn decode(bytes: &[u8]) -> (u16, u16, i32) {
+    let ty = std::mem::offset_of!(libc::input_event, type_);
+    let code = std::mem::offset_of!(libc::input_event, code);
+    let value = std::mem::offset_of!(libc::input_event, value);
+    (
+        u16::from_ne_bytes([bytes[ty], bytes[ty + 1]]),
+        u16::from_ne_bytes([bytes[code], bytes[code + 1]]),
+        i32::from_ne_bytes([
+            bytes[value],
+            bytes[value + 1],
+            bytes[value + 2],
+            bytes[value + 3],
+        ]),
+    )
+}
+
+/// `EVIOCGRAB`: take exclusive ownership of the evdev node while the widget
+/// screen is showing, so the compositor does not also act on the same touches.
+const EVIOCGRAB: libc::c_ulong = 0x4004_4590;
+
+fn read_device(device: &Device, tx: &async_channel::Sender<Event>) -> io::Result<()> {
+    let mut file = fs::File::open(&device.path)?;
+    let fd = file.as_raw_fd();
+    // Exclusive grab: while the Edge widget display is running, its touches
+    // belong to the widgets, not to compositor gestures on another surface.
+    // SAFETY: plain ioctl on our open evdev fd; the grab is released when the
+    // file is closed.
+    let grabbed = unsafe { libc::ioctl(fd, EVIOCGRAB, 1) } == 0;
+    if !grabbed {
+        eprintln!(
+            "XeneonLinux touch: could not grab {} (another client owns it)",
+            device.path.display()
+        );
+    }
+    let (min_x, max_x) = axis_range(fd, ABS_MT_POSITION_X)
+        .ok_or_else(|| io::Error::other("touchscreen has no X axis range"))?;
+    let (min_y, max_y) = axis_range(fd, ABS_MT_POSITION_Y)
+        .ok_or_else(|| io::Error::other("touchscreen has no Y axis range"))?;
+    let mut decoder = Decoder::new(min_x, max_x, min_y, max_y);
+    let record = std::mem::size_of::<libc::input_event>();
+    let mut pending: Vec<u8> = Vec::new();
+    let mut buf = vec![0u8; record * 64];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "input device closed",
+            ));
+        }
+        pending.extend_from_slice(&buf[..n]);
+        let mut consumed = 0;
+        while pending.len() - consumed >= record {
+            let bytes = &pending[consumed..consumed + record];
+            let (kind, code, value) = decode(bytes);
+            consumed += record;
+            for event in decoder.feed(kind, code, value) {
+                let _ = tx.try_send(event);
+            }
+        }
+        pending.drain(..consumed);
+        if tx.is_closed() {
+            return Ok(());
+        }
+    }
+}
+
+fn reader(tx: async_channel::Sender<Event>) {
+    let mut reported: Option<PathBuf> = None;
+    loop {
+        if tx.is_closed() {
+            break;
+        }
+        let Some(device) = discover() else {
+            if reported.take().is_some() {
+                eprintln!("XeneonLinux touch: touchscreen disconnected");
+            }
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        if reported.as_ref() != Some(&device.path) {
+            eprintln!("XeneonLinux touch: {}", device.describe());
+            reported = Some(device.path.clone());
+        }
+        if let Err(error) = read_device(&device, &tx) {
+            eprintln!(
+                "XeneonLinux touch: {} stopped: {error}",
+                device.path.display()
+            );
+            reported = None;
+            thread::sleep(Duration::from_millis(500));
+        }
+    }
+}
+
+/// Start reading the touchscreen. Events are normalised to the panel's native
+/// orientation; the returned receiver closes when the process exits.
+pub fn events() -> async_channel::Receiver<Event> {
+    let (tx, rx) = async_channel::unbounded();
+    thread::spawn(move || reader(tx));
+    rx
+}
+
+/// A deadband that suppresses finger jitter while keeping real drags.
+///
+/// A tap on a capacitive panel usually drifts several pixels between touch
+/// down and up. GPUI treats any movement beyond a few pixels as a pan, which
+/// would turn slightly imprecise taps into missed clicks, so small movement is
+/// held back until it clearly becomes a drag.
+#[derive(Default)]
+pub struct TapFilter {
+    touches: std::collections::HashMap<u64, (f32, f32, bool)>,
+}
+
+/// How far a finger may travel (in surface pixels) and still count as a tap.
+const TAP_DEADBAND: f32 = 28.0;
+
+impl TapFilter {
+    /// Map a normalised native event to surface pixels and filter small jitter.
+    /// Returns the event to forward, or `None` for suppressed movements.
+    pub fn feed(
+        &mut self,
+        event: Event,
+        rotation: Rotation,
+        width: f32,
+        height: f32,
+    ) -> Option<Event> {
+        let (nx, ny) = rotation.map(event.x, event.y);
+        let x = nx * width;
+        let y = ny * height;
+        match event.phase {
+            Phase::Started => {
+                self.touches.insert(event.id, (x, y, false));
+                Some(Event {
+                    id: event.id,
+                    phase: Phase::Started,
+                    x,
+                    y,
+                })
+            }
+            Phase::Moved => {
+                let entry = self.touches.get_mut(&event.id)?;
+                let (sx, sy, moving) = *entry;
+                if !moving && (x - sx).hypot(y - sy) <= TAP_DEADBAND {
+                    return None;
+                }
+                entry.2 = true;
+                Some(Event {
+                    id: event.id,
+                    phase: Phase::Moved,
+                    x,
+                    y,
+                })
+            }
+            Phase::Ended => {
+                let (sx, sy, moving) = self.touches.remove(&event.id)?;
+                let (x, y) = if moving { (x, y) } else { (sx, sy) };
+                Some(Event {
+                    id: event.id,
+                    phase: Phase::Ended,
+                    x,
+                    y,
+                })
+            }
+            Phase::Cancelled => {
+                let (sx, sy, _) = self.touches.remove(&event.id)?;
+                Some(Event {
+                    id: event.id,
+                    phase: Phase::Cancelled,
+                    x: sx,
+                    y: sy,
+                })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Rotation {
+    #[default]
+    None,
+    Left,
+    Inverted,
+    Right,
+}
+
+impl Rotation {
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            2 => Self::Left,
+            4 => Self::Inverted,
+            8 => Self::Right,
+            _ => Self::None,
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::None => 1,
+            Self::Left => 2,
+            Self::Inverted => 4,
+            Self::Right => 8,
+        }
+    }
+
+    /// Map native panel coordinates to coordinates on the rotated output.
+    pub fn map(self, x: f32, y: f32) -> (f32, f32) {
+        match self {
+            Self::None => (x, y),
+            Self::Left => (y, 1. - x),
+            Self::Inverted => (1. - x, 1. - y),
+            Self::Right => (1. - y, x),
+        }
+    }
+}
+
+/// Rotation of the Edge output from `kscreen-doctor -j`.
+pub fn parse_rotation(json: &str) -> Rotation {
+    let value: Value = serde_json::from_str(json).unwrap_or_default();
+    for output in value["outputs"].as_array().into_iter().flatten() {
+        if !output["enabled"].as_bool().unwrap_or(true) {
+            continue;
+        }
+        let w = output["size"]["width"].as_f64().unwrap_or(0.);
+        let h = output["size"]["height"].as_f64().unwrap_or(0.);
+        if w <= 0. || h <= 0. {
+            continue;
+        }
+        let (long, short) = (w.max(h), w.min(h));
+        if (long / short - 2560. / 720.).abs() < 0.06 {
+            return Rotation::from_code(output["rotation"].as_u64().unwrap_or(1) as u8);
+        }
+    }
+    Rotation::None
+}
+
+fn edge_rotation() -> Rotation {
+    let output = std::process::Command::new("timeout")
+        .args(["2", "kscreen-doctor", "-j"])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => parse_rotation(&String::from_utf8_lossy(&out.stdout)),
+        _ => Rotation::None,
+    }
+}
+
+/// Tracks the Edge output's rotation in the background; touches are mapped
+/// with the latest value.
+pub fn rotation_watcher() -> Arc<AtomicU8> {
+    let value = Arc::new(AtomicU8::new(Rotation::None.code()));
+    let shared = value.clone();
+    thread::spawn(move || {
+        loop {
+            shared.store(edge_rotation().code(), Ordering::Relaxed);
+            thread::sleep(Duration::from_secs(3));
+        }
+    });
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(decoder: &mut Decoder, events: &[(u16, u16, i32)]) -> Vec<Event> {
+        let mut out = Vec::new();
+        for &(kind, code, value) in events {
+            out.extend(decoder.feed(kind, code, value));
+        }
+        out
+    }
+
+    fn tap(x: i32, y: i32) -> Vec<(u16, u16, i32)> {
+        vec![
+            (EV_ABS, ABS_MT_SLOT, 0),
+            (EV_ABS, ABS_MT_TRACKING_ID, 7),
+            (EV_ABS, ABS_MT_POSITION_X, x),
+            (EV_ABS, ABS_MT_POSITION_Y, y),
+            (EV_SYN, SYN_REPORT, 0),
+            (EV_ABS, ABS_MT_TRACKING_ID, -1),
+            (EV_SYN, SYN_REPORT, 0),
+        ]
+    }
+
+    #[test]
+    fn single_tap() {
+        let mut d = Decoder::new(0, 16383, 0, 9599);
+        let events = frame(&mut d, &tap(8191, 4799));
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].phase, Phase::Started);
+        assert_eq!(events[0].id, 7);
+        assert!((events[0].x - 0.5).abs() < 0.01);
+        assert!((events[0].y - 0.5).abs() < 0.01);
+        assert_eq!(events[1].phase, Phase::Ended);
+        assert_eq!(events[1].id, 7);
+    }
+
+    #[test]
+    fn motion_is_reported() {
+        let mut d = Decoder::new(0, 1000, 0, 1000);
+        let events = frame(
+            &mut d,
+            &[
+                (EV_ABS, ABS_MT_SLOT, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, 3),
+                (EV_ABS, ABS_MT_POSITION_X, 100),
+                (EV_ABS, ABS_MT_POSITION_Y, 100),
+                (EV_SYN, SYN_REPORT, 0),
+                (EV_ABS, ABS_MT_POSITION_X, 400),
+                (EV_SYN, SYN_REPORT, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, -1),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        let phases: Vec<Phase> = events.iter().map(|e| e.phase).collect();
+        assert_eq!(phases, [Phase::Started, Phase::Moved, Phase::Ended]);
+    }
+
+    #[test]
+    fn multiple_fingers() {
+        let mut d = Decoder::new(0, 1000, 0, 1000);
+        let mut events = frame(
+            &mut d,
+            &[
+                (EV_ABS, ABS_MT_SLOT, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, 1),
+                (EV_ABS, ABS_MT_POSITION_X, 100),
+                (EV_ABS, ABS_MT_POSITION_Y, 100),
+                (EV_SYN, SYN_REPORT, 0),
+                (EV_ABS, ABS_MT_SLOT, 1),
+                (EV_ABS, ABS_MT_TRACKING_ID, 2),
+                (EV_ABS, ABS_MT_POSITION_X, 900),
+                (EV_ABS, ABS_MT_POSITION_Y, 900),
+                (EV_SYN, SYN_REPORT, 0),
+                (EV_ABS, ABS_MT_SLOT, 0),
+                (EV_ABS, ABS_MT_TRACKING_ID, -1),
+                (EV_ABS, ABS_MT_SLOT, 1),
+                (EV_ABS, ABS_MT_TRACKING_ID, -1),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].id, 1);
+        assert_eq!(events[1].id, 2);
+        assert_eq!(events[2].phase, Phase::Ended);
+        assert_eq!(events[2].id, 1);
+        assert_eq!(events[3].phase, Phase::Ended);
+        assert_eq!(events[3].id, 2);
+        events.clear();
+    }
+
+    #[test]
+    fn dropped_frame_cancels_touches() {
+        let mut d = Decoder::new(0, 1000, 0, 1000);
+        let events = frame(
+            &mut d,
+            &[
+                (EV_ABS, ABS_MT_TRACKING_ID, 5),
+                (EV_ABS, ABS_MT_POSITION_X, 50),
+                (EV_ABS, ABS_MT_POSITION_Y, 60),
+                (EV_SYN, SYN_REPORT, 0),
+                (EV_SYN, SYN_DROPPED, 0),
+                (EV_SYN, SYN_REPORT, 0),
+            ],
+        );
+        assert_eq!(events[0].phase, Phase::Started);
+        assert_eq!(events[1].phase, Phase::Cancelled);
+        assert_eq!(events.len(), 2);
+    }
+
+    #[test]
+    fn tap_filter_suppresses_jitter() {
+        let mut filter = TapFilter::default();
+        let started = filter.feed(
+            Event {
+                id: 1,
+                phase: Phase::Started,
+                x: 0.5,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        assert_eq!(started.unwrap().phase, Phase::Started);
+        let moved = filter.feed(
+            Event {
+                id: 1,
+                phase: Phase::Moved,
+                x: 0.503,
+                y: 0.5,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        assert!(moved.is_none());
+        let ended = filter
+            .feed(
+                Event {
+                    id: 1,
+                    phase: Phase::Ended,
+                    x: 0.503,
+                    y: 0.5,
+                },
+                Rotation::None,
+                2560.,
+                720.,
+            )
+            .unwrap();
+        assert_eq!(ended.phase, Phase::Ended);
+        // Snaps back to the finger-down point so the tap hits where it began.
+        assert!((ended.x - 1280.).abs() < 5.);
+        assert!((ended.y - 360.).abs() < 5.);
+    }
+
+    #[test]
+    fn tap_filter_allows_drags() {
+        let mut filter = TapFilter::default();
+        filter.feed(
+            Event {
+                id: 2,
+                phase: Phase::Started,
+                x: 0.1,
+                y: 0.1,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        let moved = filter.feed(
+            Event {
+                id: 2,
+                phase: Phase::Moved,
+                x: 0.2,
+                y: 0.1,
+            },
+            Rotation::None,
+            2560.,
+            720.,
+        );
+        assert!(moved.is_some());
+    }
+
+    #[test]
+    fn rotation_mapping() {
+        assert_eq!(Rotation::from_code(1), Rotation::None);
+        assert_eq!(Rotation::from_code(2), Rotation::Left);
+        assert_eq!(Rotation::from_code(4), Rotation::Inverted);
+        assert_eq!(Rotation::from_code(8), Rotation::Right);
+        assert_eq!(Rotation::None.map(0.25, 0.1), (0.25, 0.1));
+        assert_eq!(Rotation::Inverted.map(0.25, 0.1), (0.75, 0.9));
+        assert_eq!(Rotation::Right.map(0.25, 0.1), (0.9, 0.25));
+        assert_eq!(Rotation::Left.map(0.25, 0.1), (0.1, 0.75));
+        // Native bottom-left corner is the logical top-left after a clockwise
+        // quarter turn.
+        let (x, y) = Rotation::Right.map(0., 1.);
+        assert!(x.abs() < 1e-6 && y.abs() < 1e-6);
+    }
+
+    #[test]
+    fn kscreen_rotation() {
+        let json = r#"{"outputs":[
+            {"name":"DP-1","enabled":true,"rotation":1,"size":{"width":3840,"height":2160}},
+            {"name":"DP-2","enabled":true,"rotation":8,"size":{"width":720,"height":2560}}
+        ]}"#;
+        assert_eq!(parse_rotation(json), Rotation::Right);
+        assert_eq!(parse_rotation("not json"), Rotation::None);
+    }
+}
