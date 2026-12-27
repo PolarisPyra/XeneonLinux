@@ -45,6 +45,10 @@ if [[ -f "$legacy" ]] && grep -Fxq 'Name=Edge Control' "$legacy" && grep -Fxq "E
     ln -sfnT xeneonlinux "$HOME/.local/bin/edge-control"
     rm "$legacy"
 fi
+# Drop icon files from the old application name so nothing can resolve a stale copy.
+for old in "$theme"/*/apps/edge-control.{png,svg}; do
+    [[ -f "$old" ]] && rm -f "$old"
+done
 config="${XDG_CONFIG_HOME:-$HOME/.config}"
 if [[ -f "$config/edge-control/settings.json" && ! -e "$config/xeneonlinux/settings.json" ]]; then
     install -Dm600 "$config/edge-control/settings.json" "$config/xeneonlinux/settings.json"
@@ -52,3 +56,9 @@ fi
 if command -v gtk-update-icon-cache >/dev/null; then gtk-update-icon-cache -qtf "$theme"; fi
 if command -v update-desktop-database >/dev/null; then update-desktop-database "$data/applications"; fi
 if command -v kbuildsycoca6 >/dev/null; then kbuildsycoca6; fi
+# Notify already-running Plasma panels after refreshing the icon files.
+if [[ -n "${KDE_FULL_SESSION:-}" && -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]] && command -v dbus-send >/dev/null; then
+    # KF6 KIconLoader::emitChange(KIconLoader::Panel)
+    dbus-send --session --type=signal /KIconLoader org.kde.KIconLoader.iconChanged int32:4 ||
+        echo "Could not refresh Plasma panel icons" >&2
+fi
