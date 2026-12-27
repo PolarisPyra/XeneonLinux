@@ -256,6 +256,8 @@ pub struct Layout {
     pub show: bool,
     pub portrait: bool,
     pub pages: Vec<Page>,
+    /// Page shown on the Edge. Chosen in the editor, never switched automatically.
+    pub active_page: usize,
     pub theme: Theme,
     pub wallpaper: String,
     pub next_id: u64,
@@ -266,6 +268,7 @@ impl Default for Layout {
             show: true,
             portrait: false,
             pages: vec![Page::default()],
+            active_page: 0,
             theme: Theme::default(),
             wallpaper: String::new(),
             next_id: 1,

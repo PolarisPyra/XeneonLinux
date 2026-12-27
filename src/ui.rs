@@ -786,13 +786,17 @@ impl Panel {
                 cx,
                 move |s, _| {
                     s.wpage = i;
+                    s.layout.active_page = i;
                     s.select(None);
+                    s.save();
+                    s.sync_edge();
                 },
             ));
         }
         pages = pages.child(btn("addpage", "+ Add Page", false, cx, |s, _| {
             s.layout.pages.push(widgets::Page::default());
             s.wpage = s.layout.pages.len() - 1;
+            s.layout.active_page = s.wpage;
             s.select(None);
             s.save();
             s.sync_edge();
@@ -946,7 +950,9 @@ impl Panel {
                             s.msg = "Keep at least one page".into();
                         } else {
                             s.layout.pages.remove(i);
-                            s.wpage = s.wpage.min(s.layout.pages.len() - 1);
+                            let last = s.layout.pages.len() - 1;
+                            s.wpage = s.wpage.min(last);
+                            s.layout.active_page = s.layout.active_page.min(last);
                             s.select(None);
                             s.save();
                             s.sync_edge();

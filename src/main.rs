@@ -585,6 +585,9 @@ impl Panel {
         let cached = Cached::load();
         let cfg = Config::load();
         let layout = cfg.layout.clone();
+        let layout_page = layout
+            .active_page
+            .min(layout.pages.len().saturating_sub(1));
         let mut panel = Self {
             cfg,
             layout,
@@ -598,7 +601,7 @@ impl Panel {
             moving: None,
             move_target: None,
             tab: 0,
-            wpage: 0,
+            wpage: layout_page,
             sel: None,
             adding: None,
             editing: None,
@@ -920,11 +923,9 @@ fn edge_display(cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
 struct EdgeApp {
     state: State,
     layout: Arc<Mutex<Layout>>,
-    page: usize,
     seen_version: u64,
     last_minute: u32,
     last_second: u32,
-    page_at: Instant,
 }
 impl EdgeApp {
     fn new(cx: &mut Context<Self>, state: State, layout: Arc<Mutex<Layout>>) -> Self {
@@ -956,14 +957,7 @@ impl EdgeApp {
                             }
                         }
                     }
-                    if v.page_at.elapsed() >= Duration::from_secs(15) {
-                        let n = v.layout.lock().unwrap().pages.len().max(1);
-                        if n > 1 {
-                            v.page = (v.page + 1) % n;
-                            refresh = true;
-                        }
-                        v.page_at = Instant::now();
-                    }
+
                     let (version, live) = v
                         .state
                         .lock()
@@ -1003,11 +997,9 @@ impl EdgeApp {
         Self {
             state,
             layout,
-            page: 0,
             seen_version: 0,
             last_minute: 0,
             last_second: 0,
-            page_at: Instant::now(),
         }
     }
 }
@@ -1040,7 +1032,9 @@ impl Render for EdgeApp {
         let scale = (f32::from(vp.width) / sw)
             .min(f32::from(vp.height) / sh)
             .max(0.01);
-        let page = self.page.min(layout.pages.len().saturating_sub(1));
+        let page = layout
+            .active_page
+            .min(layout.pages.len().saturating_sub(1));
         let c = render::Ctx {
             live: &live,
             theme: layout.theme,
