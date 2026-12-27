@@ -16,6 +16,7 @@ Use the **Xeneon Edge** application in KDE or run `cargo run --locked`. XeneonLi
 
 ## Controls
 
+- Factory reset sends the monitor's own restore-defaults command over DDC/CI (VCP 04) and reloads the resulting settings. On the XENEON EDGE this restores brightness 95, contrast 50, sharpness 2, RGB gains 151/127/139 and the User 1 preset, along with the display's other OSD settings. `xeneonlinux reset` does the same from a terminal.
 - Drag a slider or use + and − to adjust the Edge immediately. The thumb follows the pointer continuously. Hardware writes use the latest value per slider, then check the final readings after a short pause. Presets apply immediately. Choose Custom to adjust RGB. Refresh after a DDC error to check the actual values. Saving is only needed for reusable profiles.
 - Save Day, Night and Gaming snapshots in Profiles. Apply or select a saved quick profile to write it immediately. Tray actions use these same slots. Profiles and preferences live in `~/.config/xeneonlinux/settings.json` or `$XDG_CONFIG_HOME/xeneonlinux/settings.json`.
 - Automation is off initially. Save Day and Night before enabling scheduling. The current slot applies on enable and startup, then changes at 07:00 and 21:00 local time. Lock automation requests standby on session lock and wakes on unlock. Keep one main window running, minimized if desired. Closing ends automation.
@@ -29,6 +30,7 @@ Bind these commands in KDE System Settings → Keyboard → Shortcuts as desired
 ```
 xeneonlinux status
 xeneonlinux toggle
+xeneonlinux reset
 xeneonlinux off
 xeneonlinux on
 xeneonlinux day
@@ -43,4 +45,4 @@ For per-game standby, use `xeneonlinux game COMMAND [ARGS...]`. For Steam launch
 
 Run `cargo test`, `cargo clippy -- -D warnings`, then `cargo build && bash tests/monitor.sh`. The shell test shadows ddcutil with a Python simulator and redirects configuration to a temporary directory. Real hardware can be checked read-only with `xeneonlinux status`.
 
-No USB touch mapping, firmware updates, undocumented vendor commands, factory reset or input switching. The monitor advertises generic ports that may not exist on the device.
+No USB touch mapping, firmware updates, undocumented vendor commands or input switching. The monitor advertises generic ports that may not exist on the device.

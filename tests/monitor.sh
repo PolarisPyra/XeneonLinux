@@ -15,7 +15,10 @@ file=os.environ['XDG_CONFIG_HOME']+'/state'
 data=json.load(open(file)) if os.path.exists(file) else dict(zip('10 12 87 16 18 1A 14 D6'.split(),[95,50,2,151,127,139,11,1]))
 if 'setvcp' in args:
     key,val=args[-2:]
-    data[key]=2 if key=='D6' and val=='04' else int(val)
+    if key=='04' and val=='01':
+        data=dict(zip('10 12 87 16 18 1A 14 D6'.split(),[95,50,2,151,127,139,11,1]))
+    else:
+        data[key]=2 if key=='D6' and val=='04' else int(val)
     json.dump(data,open(file,'w'))
 else:
     for key in args[6:]:
@@ -32,3 +35,4 @@ bin=target/debug/xeneonlinux
 "$bin" game true
 "$bin" status | grep On
 if "$bin" gaming; then exit 1; fi
+"$bin" reset | grep -F 'Brightness 95 • Contrast 50 • Sharpness 2 • RGB [151, 127, 139] • Preset 11'

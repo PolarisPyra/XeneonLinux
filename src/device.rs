@@ -68,6 +68,19 @@ pub fn switch(on: bool) -> Result<()> {
     }
     Err("Power change unconfirmed".into())
 }
+/// Ask the monitor to restore its full factory defaults (VCP 04) and wait for it to respond again.
+pub fn factory_reset() -> Result<()> {
+    ddc(&["--noverify", "setvcp", "04", "01"])?;
+    let mut last = String::from("Display did not respond after factory reset");
+    for wait in [1, 2, 4] {
+        thread::sleep(Duration::from_secs(wait));
+        match read() {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
 pub fn read() -> Result<Picture> {
     let s = ddc(&["getvcp", "10", "12", "87", "16", "18", "1A", "14"])?;
     let mut a = [0; 7];

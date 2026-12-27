@@ -145,11 +145,18 @@ impl Panel {
                 .child(label("Use Wake or Refresh to reconnect."));
         }
         let color = self.page == 1;
-        let mut body = card().gap_5().child(heading(if color {
-            "Color preset"
-        } else {
-            "Picture settings"
-        }));
+        let mut body = card().gap_5().child(
+            row()
+                .justify_between()
+                .child(heading(if color {
+                    "Color preset"
+                } else {
+                    "Picture settings"
+                }))
+                .child(btn("factory-reset", "Factory reset", false, cx, |s, _| {
+                    s.do_action(Action::Reset)
+                })),
+        );
         if color {
             let mut chips = row().flex_wrap().gap_2();
             for (v, n) in PRESETS {

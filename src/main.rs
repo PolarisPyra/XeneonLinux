@@ -43,6 +43,7 @@ enum Action {
     Read,
     Power(bool),
     Apply(Picture),
+    Reset,
     Profile(usize),
     Show,
 }
@@ -89,6 +90,7 @@ fn run(a: Action) -> Response {
     match a {
         Action::Power(on) => device::switch(on)?,
         Action::Apply(p) => device::apply(p)?,
+        Action::Reset => device::factory_reset()?,
         _ => (),
     }
     if device::power()? {
@@ -414,6 +416,7 @@ fn main() {
             "on" => run(Action::Power(true)),
             "off" => run(Action::Power(false)),
             "toggle" => device::power().and_then(|on| run(Action::Power(!on))),
+            "reset" => run(Action::Reset),
             "day" | "night" | "gaming" => {
                 let i = NAMES.iter().position(|n| n.to_lowercase() == arg).unwrap();
                 cfg.profiles[i]
@@ -422,7 +425,7 @@ fn main() {
             }
             _ => {
                 println!(
-                    "xeneonlinux [dashboard|status|on|off|toggle|day|night|gaming|game COMMAND]"
+                    "xeneonlinux [dashboard|status|on|off|toggle|reset|day|night|gaming|game COMMAND]"
                 );
                 return;
             }
