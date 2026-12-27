@@ -5,7 +5,11 @@ use std::{
     hash::{Hash, Hasher},
     path::PathBuf,
     process::Command,
-    sync::{Mutex, OnceLock, mpsc::Sender},
+    sync::{
+        Mutex, OnceLock,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::{Duration, Instant},
 };
 use zbus::zvariant::Value;
 pub fn output(bin: &str, args: &[&str]) -> String {
@@ -429,13 +433,56 @@ pub fn media(player: String, method: &'static str) {
         wake();
     }
 }
+/// Set a channel's volume, coalescing bursts so dragging a fader sends one
+/// command per channel every ~45 ms instead of one per pointer movement.
 pub fn set_volume(app: Option<u32>, percent: u32) {
-    let p = format!("{}%", percent.min(150));
-    match app {
-        Some(i) => spawn("pactl", &["set-sink-input-volume", &i.to_string(), &p]),
-        None => spawn("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &p]),
+    static QUEUE: OnceLock<Sender<(Option<u32>, u32)>> = OnceLock::new();
+    let tx = QUEUE.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || volume_worker(rx));
+        tx
+    });
+    let _ = tx.send((app, percent));
+}
+
+fn volume_worker(rx: Receiver<(Option<u32>, u32)>) {
+    use std::collections::HashMap;
+    while let Ok(first) = rx.recv() {
+        let mut pending: HashMap<Option<u32>, u32> = HashMap::new();
+        pending.insert(first.0, first.1);
+        // First command goes out immediately; later ones within the window
+        // collapse into the latest value per channel.
+        let deadline = Instant::now() + Duration::from_millis(45);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match rx.recv_timeout(remaining) {
+                Ok((app, percent)) => {
+                    pending.insert(app, percent);
+                }
+                Err(_) => break,
+            }
+        }
+        for (app, percent) in pending {
+            let p = format!("{}%", percent.min(150));
+            let mut cmd = match app {
+                Some(i) => {
+                    let mut c = Command::new("pactl");
+                    c.args(["set-sink-input-volume", &i.to_string(), &p]);
+                    c
+                }
+                None => {
+                    let mut c = Command::new("wpctl");
+                    c.args(["set-volume", "@DEFAULT_AUDIO_SINK@", &p]);
+                    c
+                }
+            };
+            let _ = cmd
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        wake();
     }
-    wake();
 }
 pub fn toggle_mute(app: Option<u32>) {
     match app {

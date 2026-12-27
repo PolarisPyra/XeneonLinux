@@ -19,6 +19,7 @@ pub enum Kind {
     YouTube,
     SensorChart,
     VolumeControl,
+    VolumeFaders,
     Media,
     Notifications,
     DigitalClock,
@@ -28,7 +29,7 @@ pub enum Kind {
 }
 
 /// Widget catalog in iCUE's panel order.
-pub const CATALOG: [Kind; 14] = [
+pub const CATALOG: [Kind; 15] = [
     Kind::ImageVideo,
     Kind::Gallery,
     Kind::IFrame,
@@ -37,6 +38,7 @@ pub const CATALOG: [Kind; 14] = [
     Kind::YouTube,
     Kind::SensorChart,
     Kind::VolumeControl,
+    Kind::VolumeFaders,
     Kind::Media,
     Kind::Notifications,
     Kind::DigitalClock,
@@ -56,6 +58,7 @@ impl Kind {
             Kind::YouTube => "YouTube Video",
             Kind::SensorChart => "Sensor Chart",
             Kind::VolumeControl => "Volume Control",
+            Kind::VolumeFaders => "Volume Faders",
             Kind::Media => "Media",
             Kind::Notifications => "Notifications",
             Kind::DigitalClock => "Digital Clock",
@@ -74,6 +77,9 @@ impl Kind {
             Kind::YouTube => "Pin a YouTube video. Tapping the widget opens it.",
             Kind::SensorChart => "Plot a system sensor over time.",
             Kind::VolumeControl => "Adjust the output volume and per-app mixer.",
+            Kind::VolumeFaders => {
+                "Vertical faders for output and app volume, with app icons and play/pause controls."
+            }
             Kind::Media => "Show what's playing and control playback.",
             Kind::Notifications => "Show desktop notifications on the Edge.",
             Kind::DigitalClock => "Large digital time and date.",
@@ -84,7 +90,11 @@ impl Kind {
     }
     pub fn default_size(self) -> Size {
         match self {
-            Kind::Media | Kind::TwitchChat | Kind::VolumeControl | Kind::Notifications => Size::M,
+            Kind::Media
+            | Kind::TwitchChat
+            | Kind::VolumeControl
+            | Kind::VolumeFaders
+            | Kind::Notifications => Size::M,
             _ => Size::S,
         }
     }

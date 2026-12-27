@@ -7,7 +7,7 @@ use crate::{
 };
 use chrono::{DateTime, Local, Timelike};
 use gpui::{prelude::*, *};
-use std::path::PathBuf;
+use std::{cell::Cell, path::PathBuf, rc::Rc};
 
 /// Physical canvas of the XENEON EDGE in landscape.
 pub const EDGE: (f32, f32) = (2560., 720.);
@@ -437,6 +437,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         }
         Kind::Media => media(w, c, tile),
         Kind::VolumeControl => volume(w, c, tile),
+        Kind::VolumeFaders => vfaders(w, c, tile),
         Kind::LaunchApp => {
             if s.apps.is_empty() {
                 empty(c, w.kind, "Add apps in the widget settings").into_any_element()
@@ -902,6 +903,617 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .into_any_element()
 }
 
+/// Volume percentage at pointer height `y` on a vertical fader whose travel
+/// spans `height` from `top` (top is 100%, bottom is 0%).
+pub fn fader_percent(top: f32, height: f32, y: f32) -> u32 {
+    let fraction = ((top + height - y) / height.max(1.)).clamp(0., 1.);
+    (fraction * 100.).round() as u32
+}
+
+/// Apply a pointer position on a fader track to its channel's volume.
+fn fader_apply(
+    bounds: Bounds<Pixels>,
+    inset: Pixels,
+    y: Pixels,
+    state: &crate::State,
+    app: Option<u32>,
+    window: &mut Window,
+) {
+    let top = f32::from(bounds.origin.y) + f32::from(inset);
+    let height = f32::from(bounds.size.height) - 2. * f32::from(inset);
+    let percent = fader_percent(top, height, f32::from(y));
+    let unchanged = state.lock().ok().is_some_and(|s| match app {
+        None => s.live.volume == percent,
+        Some(index) => s
+            .live
+            .apps
+            .iter()
+            .find(|a| a.index == index)
+            .is_some_and(|a| a.volume == percent),
+    });
+    if unchanged {
+        return;
+    }
+    crate::set_volume_optimistic(state, app, percent);
+    crate::live::set_volume(app, percent);
+    window.refresh();
+}
+
+/// Slide a fader by a scroll or vertical pan delta. A drag across the fader's
+/// full height covers its full range.
+fn fader_scroll(
+    state: &crate::State,
+    app: Option<u32>,
+    delta: ScrollDelta,
+    height: f32,
+    window: &mut Window,
+) {
+    let dy = match delta {
+        ScrollDelta::Pixels(p) => f32::from(p.y),
+        ScrollDelta::Lines(p) => p.y * 30.,
+    };
+    if dy == 0. || !dy.is_finite() {
+        return;
+    }
+    // Finger up (negative y) raises the volume.
+    let step = -dy / height.max(60.) * 100.;
+    let current = {
+        let Ok(s) = state.lock() else { return };
+        match app {
+            None => s.live.volume,
+            Some(index) => match s.live.apps.iter().find(|a| a.index == index) {
+                Some(a) => a.volume,
+                None => return,
+            },
+        }
+    };
+    let next = (current as f32 + step).round().clamp(0., 150.) as u32;
+    if next == current {
+        return;
+    }
+    crate::set_volume_optimistic(state, app, next);
+    crate::live::set_volume(app, next);
+    window.refresh();
+}
+
+/// Paint one detailed vertical fader: recessed slot, accent fill, tick marks and
+/// a fader cap on the `fraction` (0..=1) line.
+fn paint_fader(
+    b: Bounds<Pixels>,
+    fraction: f32,
+    muted: bool,
+    theme: Theme,
+    scale: f32,
+    compact: bool,
+    win: &mut Window,
+) {
+    let unit = |v: f32| px(v * scale);
+    let cx = b.center().x;
+    let cap_h = unit(if compact { 18. } else { 24. });
+    let track_w = unit(if compact { 14. } else { 20. });
+    let travel = (b.size.height - cap_h).max(px(1.));
+    let track = Bounds::new(
+        point(cx - track_w / 2., b.origin.y + cap_h / 2.),
+        size(track_w, travel),
+    );
+    let text = theme.text;
+    // Recessed slot.
+    win.paint_quad(fill(track, rgba((text << 8) | 0x24)).corner_radii(track_w / 2.));
+    // Tick marks beside the slot: one per 5%, longer at each quarter.
+    for i in 0..=20 {
+        let f = i as f32 / 20.;
+        let y = track.origin.y + travel * (1. - f);
+        let major = i % 5 == 0;
+        let len = unit(if major {
+            if compact { 8. } else { 12. }
+        } else if compact {
+            4.
+        } else {
+            6.
+        });
+        let mut p = PathBuilder::stroke(unit(if major { 1.8 } else { 1.2 }));
+        p.move_to(point(track.origin.x - len, y));
+        p.line_to(point(track.origin.x, y));
+        p.move_to(point(track.origin.x + track_w, y));
+        p.line_to(point(track.origin.x + track_w + len, y));
+        if let Ok(path) = p.build() {
+            win.paint_path(path, rgba((text << 8) | if major { 0x99 } else { 0x55 }));
+        }
+    }
+    // Filled part from the bottom up to the cap.
+    let cap_y = track.origin.y + travel * (1. - fraction.clamp(0., 1.));
+    let fill_h = track.origin.y + track.size.height - cap_y;
+    let fill_color = if muted {
+        rgba((text << 8) | 0x44)
+    } else {
+        Rgba {
+            a: 0.92,
+            ..rgb(theme.accent)
+        }
+    };
+    if fill_h > px(0.5) {
+        let radius = px((f32::from(fill_h) / 2.)
+            .min(f32::from(track_w) / 2.)
+            .max(0.));
+        win.paint_quad(
+            fill(
+                Bounds::new(point(track.origin.x, cap_y), size(track_w, fill_h)),
+                fill_color,
+            )
+            .corner_radii(radius),
+        );
+    }
+    // Fader cap with grip ribs.
+    let cap_w = unit(if compact { 44. } else { 58. });
+    let cap = Bounds::new(
+        point(cx - cap_w / 2., cap_y - cap_h / 2.),
+        size(cap_w, cap_h),
+    );
+    let cap_color = if muted {
+        rgba((text << 8) | 0x66)
+    } else {
+        rgb(theme.accent)
+    };
+    win.paint_quad(
+        fill(cap, cap_color)
+            .corner_radii(cap_h / 2.)
+            .border_widths(unit(1.5))
+            .border_color(rgba(0x00000099)),
+    );
+    let grip = if muted {
+        rgba((text << 8) | 0x99)
+    } else {
+        rgba(0x00000080)
+    };
+    for dy in [-0.2f32, 0., 0.2] {
+        let gy = cap.center().y + cap_h * dy;
+        let half = cap_w * 0.22;
+        let mut p = PathBuilder::stroke(unit(1.8));
+        p.move_to(point(cap.center().x - half, gy));
+        p.line_to(point(cap.center().x + half, gy));
+        if let Ok(path) = p.build() {
+            win.paint_path(path, grip);
+        }
+    }
+}
+
+/// A mixer channel: the system output or one app's audio stream.
+struct Channel {
+    app: Option<u32>,
+    name: String,
+    icon: String,
+    volume: u32,
+    muted: bool,
+}
+
+/// Interactive vertical fader track for one channel. Tapping sets the level at
+/// the touch point; dragging with a mouse follows the pointer.
+fn fader_lane(
+    w: &Widget,
+    c: &Ctx,
+    ch: &Channel,
+    n: usize,
+    fraction: f32,
+    inset: Pixels,
+    compact: bool,
+) -> AnyElement {
+    let theme = c.theme;
+    let scale = c.scale;
+    let muted = ch.muted;
+    let app = ch.app;
+    let dragging = Rc::new(Cell::new(false));
+    if !c.interactive {
+        return div()
+            .relative()
+            .flex_1()
+            .h_full()
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |b, _, win, _| {
+                        paint_fader(b, fraction, muted, theme, scale, compact, win);
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element();
+    }
+    let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
+    let prepaint_bounds = bounds.clone();
+    let state_down = c.state.clone();
+    let bounds_down = bounds.clone();
+    let dragging_down = dragging.clone();
+    let state_move = c.state.clone();
+    let dragging_move = dragging.clone();
+    let dragging_up = dragging;
+    let state_scroll = c.state.clone();
+    let bounds_scroll = bounds.clone();
+    div()
+        .id(SharedString::from(format!("vfader-{}-{n}", w.id)))
+        .relative()
+        .flex_1()
+        .h_full()
+        .cursor_pointer()
+        .child(
+            canvas(
+                move |b, _, _| {
+                    prepaint_bounds.set(b);
+                },
+                move |b, _, win, _| {
+                    paint_fader(b, fraction, muted, theme, scale, compact, win);
+                    win.on_mouse_event(move |e: &MouseMoveEvent, phase, win, _cx| {
+                        if phase == DispatchPhase::Bubble
+                            && dragging_move.get()
+                            && e.dragging()
+                            && let Some(state) = &state_move
+                        {
+                            fader_apply(b, inset, e.position.y, state, app, win);
+                        }
+                    });
+                    win.on_mouse_event(move |_: &MouseUpEvent, phase, _, _| {
+                        if phase == DispatchPhase::Bubble && dragging_up.get() {
+                            dragging_up.set(false);
+                        }
+                    });
+                },
+            )
+            .size_full(),
+        )
+        .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, win, _cx| {
+            dragging_down.set(true);
+            if let Some(state) = &state_down {
+                fader_apply(bounds_down.get(), inset, e.position.y, state, app, win);
+            }
+        })
+        // Vertical touch drags arrive as pans (scroll deltas); wheel input too.
+        // Slide the fader by that distance so dragging a fader works by touch.
+        .on_scroll(move |e: &ScrollEvent, window, _cx| {
+            if let Some(state) = &state_scroll {
+                fader_scroll(
+                    state,
+                    app,
+                    e.delta,
+                    f32::from(bounds_scroll.get().size.height),
+                    window,
+                );
+            }
+        })
+        .into_any_element()
+}
+
+/// Channel strip: icon and name, percentage readout, fader, mute button.
+fn channel_strip(
+    w: &Widget,
+    c: &Ctx,
+    ch: &Channel,
+    n: usize,
+    compact: bool,
+    strip_w: f32,
+) -> AnyElement {
+    let theme = c.theme;
+    let fg = c.fg();
+    let dim = c.dim();
+    let icon_sz = if compact { 24. } else { 34. };
+    let name_text = if ch.name.is_empty() {
+        "App".to_string()
+    } else {
+        ch.name.clone()
+    };
+    let icon_el: AnyElement = match ch.app {
+        None => (if ch.muted {
+            Icon::VolumeMute
+        } else {
+            Icon::Volume
+        })
+        .el(icon_sz, if ch.muted { dim } else { c.accent() })
+        .into_any_element(),
+        Some(_) => match feeds::icon(&ch.icon) {
+            Some(p) => img(p).size(c.px(icon_sz * 0.92)).into_any_element(),
+            None => Icon::Music
+                .el(icon_sz, if ch.muted { dim } else { fg })
+                .into_any_element(),
+        },
+    };
+    let cap = if compact { 18. } else { 24. };
+    let inset = c.px(cap / 2.);
+    let fraction = (ch.volume as f32 / 100.).clamp(0., 1.);
+    let scale_fs = if compact { 11. } else { 14. };
+    let lpad = (inset - c.px(scale_fs * 0.6)).max(px(0.));
+    let labels = div()
+        .h_full()
+        .flex()
+        .flex_col()
+        .justify_between()
+        .items_end()
+        .pr(c.px(4.))
+        .pt(lpad)
+        .pb(lpad)
+        .text_size(c.px(scale_fs))
+        .text_color(dim)
+        .child("100")
+        .child("75")
+        .child("50")
+        .child("25")
+        .child("0");
+    let fader = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .gap(c.px(2.))
+        .child(labels)
+        .child(fader_lane(w, c, ch, n, fraction, inset, compact));
+    let state_mute = c.state.clone();
+    let app = ch.app;
+    let mute_btn = button(
+        c,
+        format!("vfmute-{}-{n}", w.id),
+        if ch.muted {
+            Icon::VolumeMute
+        } else {
+            Icon::Volume
+        },
+        if compact { 32. } else { 44. },
+        move || {
+            if let Some(state) = &state_mute {
+                crate::toggle_mute_optimistic(state, app);
+            }
+            crate::live::toggle_mute(app);
+        },
+    );
+    let value = div()
+        .text_size(c.px(if compact { 19. } else { 28. }))
+        .font_weight(FontWeight::BOLD)
+        .line_height(relative(1.))
+        .text_color(if ch.muted { dim } else { c.accent() })
+        .child(if ch.muted {
+            "Muted".to_string()
+        } else {
+            format!("{}%", ch.volume)
+        });
+    let mut strip = div()
+        .w(c.px(strip_w))
+        .h_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(c.px(if compact { 6. } else { 10. }))
+        .p(c.px(if compact { 8. } else { 12. }))
+        .rounded(c.px(14.))
+        .bg(rgba((theme.text << 8) | 0x0d));
+    if compact {
+        strip = strip.child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(c.px(6.))
+                .child(icon_el)
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(c.px(16.))
+                        .text_color(if ch.muted { dim } else { fg })
+                        .child(name_text),
+                ),
+        );
+    } else {
+        strip = strip.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(c.px(4.))
+                .child(icon_el)
+                .child(
+                    div()
+                        .w_full()
+                        .truncate()
+                        .text_center()
+                        .text_size(c.px(20.))
+                        .text_color(if ch.muted { dim } else { fg })
+                        .child(name_text),
+                ),
+        );
+    }
+    strip = strip.child(value).child(fader).child(mute_btn);
+    strip.into_any_element()
+}
+
+/// Volume mixer rendered as vertical faders, with a now-playing header and
+/// play/pause transport.
+fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
+    let l = c.live;
+    let compact = tile.1 < 520.;
+    let pad = if compact { 16. } else { 24. };
+    let gap = if compact { 10. } else { 16. };
+    let ctl = if compact {
+        38.
+    } else {
+        (tile.1 * 0.085).clamp(46., 60.)
+    };
+    let (p1, p2, p3) = (l.player.clone(), l.player.clone(), l.player.clone());
+    let has_media = !l.title.is_empty();
+    let now_title = if has_media {
+        l.title.clone()
+    } else {
+        "No active media".to_string()
+    };
+    let now_artist = if l.album.is_empty() {
+        l.artist.clone()
+    } else {
+        format!("{} — {}", l.artist, l.album)
+    };
+    let state_play = c.state.clone();
+    let play_btn = button(
+        c,
+        format!("vfplay-{}", w.id),
+        if l.playing { Icon::Pause } else { Icon::Play },
+        ctl,
+        move || {
+            if let Some(state) = &state_play {
+                crate::toggle_play_optimistic(state);
+            }
+            crate::live::media(p2.clone(), "PlayPause");
+        },
+    );
+    let prev_btn = button(
+        c,
+        format!("vfprev-{}", w.id),
+        Icon::Prev,
+        ctl * 0.78,
+        move || crate::live::media(p1.clone(), "Previous"),
+    );
+    let next_btn = button(
+        c,
+        format!("vfnext-{}", w.id),
+        Icon::Next,
+        ctl * 0.78,
+        move || crate::live::media(p3.clone(), "Next"),
+    );
+    let mut header = div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(c.px(if compact { 8. } else { 12. }))
+        .child(Icon::Faders.el(if compact { 26. } else { 32. }, c.accent()))
+        .child(title(c, "Volume Mixer"))
+        .child(div().flex_1());
+    if !compact {
+        header = header.child(match l.art.clone() {
+            Some(p) => img(p)
+                .flex_none()
+                .size(c.px(52.))
+                .rounded(c.px(10.))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
+            None => div()
+                .flex_none()
+                .size(c.px(52.))
+                .rounded(c.px(10.))
+                .bg(c.faint())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::Music.el(26., c.dim()))
+                .into_any_element(),
+        });
+    }
+    let mut info = div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .items_end()
+        .gap(c.px(2.))
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .text_right()
+                .text_size(c.px(if compact { 18. } else { 24. }))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if has_media { c.fg() } else { c.dim() })
+                .child(now_title),
+        );
+    if !compact && !now_artist.is_empty() {
+        info = info.child(
+            div()
+                .w_full()
+                .truncate()
+                .text_right()
+                .text_size(c.px(17.))
+                .text_color(c.dim())
+                .child(now_artist),
+        );
+    }
+    header = header.child(info).child(
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(c.px(if compact { 8. } else { 12. }))
+            .child(prev_btn)
+            .child(play_btn)
+            .child(next_btn),
+    );
+
+    let mut channels: Vec<Channel> = vec![Channel {
+        app: None,
+        name: "Output".into(),
+        icon: String::new(),
+        volume: l.volume,
+        muted: l.muted,
+    }];
+    for a in &l.apps {
+        channels.push(Channel {
+            app: Some(a.index),
+            name: a.name.clone(),
+            icon: a.icon.clone(),
+            volume: a.volume,
+            muted: a.muted,
+        });
+    }
+    let inner_w = tile.0 - 2. * pad;
+    let bank_gap = if compact { 8. } else { 12. };
+    let strip_min = if compact { 178. } else { 172. };
+    let max_strip = if compact { 250. } else { 300. };
+    let fit = (((inner_w + bank_gap) / (strip_min + bank_gap)).floor() as usize).max(1);
+    let shown = channels.len().min(fit);
+    let extra = channels.len() - shown;
+    let extra_w = if extra > 0 { 64. + bank_gap } else { 0. };
+    let strip_w = ((inner_w - extra_w - bank_gap * (shown as f32 - 1.)).max(100.) / shown as f32)
+        .min(max_strip);
+    let mut bank = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .items_stretch()
+        .justify_center()
+        .gap(c.px(bank_gap));
+    for (n, ch) in channels.iter().take(shown).enumerate() {
+        bank = bank.child(channel_strip(w, c, ch, n, compact, strip_w));
+    }
+    if extra > 0 {
+        bank = bank.child(
+            div()
+                .w(c.px(64.))
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(c.px(2.))
+                .child(
+                    div()
+                        .text_size(c.px(if compact { 18. } else { 24. }))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(c.dim())
+                        .child(format!("+{extra}")),
+                )
+                .child(
+                    div()
+                        .text_size(c.px(if compact { 12. } else { 14. }))
+                        .text_color(c.dim())
+                        .child("more"),
+                ),
+        );
+    }
+    div()
+        .size_full()
+        .p(c.px(pad))
+        .flex()
+        .flex_col()
+        .gap(c.px(gap))
+        .child(header)
+        .child(bank)
+        .into_any_element()
+}
+
 fn web(w: &Widget, c: &Ctx) -> AnyElement {
     let s = &w.settings;
     if s.path.is_empty() {
@@ -1019,4 +1631,21 @@ pub fn screen(layout: &Layout, page: usize, c: &Ctx) -> Div {
         }
     }
     root
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fader_percent;
+
+    #[test]
+    fn fader_maps_pointer_height_to_percent() {
+        assert_eq!(fader_percent(100., 200., 300.), 0);
+        assert_eq!(fader_percent(100., 200., 100.), 100);
+        assert_eq!(fader_percent(100., 200., 200.), 50);
+        assert_eq!(fader_percent(100., 200., 150.), 75);
+        assert_eq!(fader_percent(100., 200., 250.), 25);
+        // Clamped above the top and below the bottom.
+        assert_eq!(fader_percent(100., 200., 0.), 100);
+        assert_eq!(fader_percent(100., 200., 900.), 0);
+    }
 }

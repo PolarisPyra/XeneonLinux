@@ -67,6 +67,7 @@ Screen Setup holds the display mode (landscape or portrait), pages, and **Screen
 | Sensor Chart | Plots CPU load or temperature, memory, GPU load/temperature/power, VRAM or NVMe temperature over time. |
 | 2 Sensors | Two sensor gauges side by side. |
 | Volume Control | Output volume plus a per-app mixer, using wpctl and pactl. |
+| Volume Faders | Vertical faders for output and every app, with a 0–100 scale, app icons, mute buttons and media play/pause controls. Tap anywhere on a fader to set its level, or drag it with a mouse. |
 | Media | Current MPRIS track with artwork, progress and playback buttons. |
 | Notifications | Recent desktop notifications from the session bus. |
 | Digital, Flip and Analog Clocks | Time, date, 12/24 hour and optional seconds. |

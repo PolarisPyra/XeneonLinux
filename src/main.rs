@@ -1239,8 +1239,10 @@ impl EdgeApp {
             let mut ticks: u64 = 0;
             let mut attempts: u32 = 0;
             loop {
+                // Fast enough that a dragged fader and a tapped button show
+                // their new state on the next frame.
                 cx.background_executor()
-                    .timer(Duration::from_millis(100))
+                    .timer(Duration::from_millis(33))
                     .await;
                 ticks += 1;
                 let alive = this.update(cx, |v, cx| {

@@ -613,7 +613,7 @@ impl Panel {
         }
         if matches!(
             kind,
-            Kind::Media | Kind::VolumeControl | Kind::Notifications
+            Kind::Media | Kind::VolumeControl | Kind::VolumeFaders | Kind::Notifications
         ) {
             c = c.child(label(kind.info()));
         }
