@@ -323,10 +323,6 @@ impl Page {
                     .all(|c| !want.contains(c))
             })
     }
-    /// Whether the page has room for a new widget of this kind at its default size.
-    pub fn fits_for(&self, kind: Kind) -> bool {
-        (0..SLOTS).any(|s| self.fits(s, kind.default_size(), None))
-    }
     /// Anchor nearest to `slot` for a widget of `size`, clamped into the grid.
     pub fn clamp_slot(slot: usize, size: Size) -> usize {
         let (w, h) = size.cells();

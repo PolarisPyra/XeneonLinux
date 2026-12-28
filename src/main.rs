@@ -502,10 +502,12 @@ struct Panel {
     /// Widget being dragged to a new slot, and the slot under the pointer.
     moving: Option<u64>,
     move_target: Option<usize>,
+    /// Kind of catalog widget being dragged onto the preview, and its target slot.
+    placing: Option<Kind>,
+    place_target: Option<usize>,
     tab: usize,
     wpage: usize,
     sel: Option<u64>,
-    adding: Option<Kind>,
     editing: Option<Edit>,
     app_query: String,
     focus: FocusHandle,
@@ -810,10 +812,11 @@ impl Panel {
             preview: Rc::new(Cell::new(Bounds::default())),
             moving: None,
             move_target: None,
+            placing: None,
+            place_target: None,
             tab: 0,
             wpage: layout_page,
             sel: None,
-            adding: None,
             editing: None,
             app_query: String::new(),
             focus: cx.focus_handle(),
@@ -1051,8 +1054,14 @@ impl Panel {
             self.msg = "That spot is already taken".into();
         }
     }
-    /// Slot under the pointer inside the page preview.
-    fn preview_slot(&self, position: Point<Pixels>) -> Option<usize> {
+    /// Anchor slot under the pointer inside the page preview for a widget of
+    /// `size`, when that spot can hold it.
+    fn preview_anchor(
+        &self,
+        position: Point<Pixels>,
+        size: widgets::Size,
+        except: Option<u64>,
+    ) -> Option<usize> {
         let b = self.preview.get();
         if b.size.width <= px(0.) || b.size.height <= px(0.) {
             return None;
@@ -1064,8 +1073,6 @@ impl Panel {
         }
         let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
         let page_ref = self.layout.pages.get(page)?;
-        let id = self.moving?;
-        let size = page_ref.widgets.iter().find(|w| w.id == id)?.size;
         let raw = if self.layout.portrait {
             ((fy * widgets::SLOTS as f32).floor() as usize).min(widgets::SLOTS - 1)
         } else {
@@ -1074,7 +1081,56 @@ impl Panel {
             col * widgets::ROWS + row
         };
         let anchor = widgets::Page::clamp_slot(raw, size);
-        page_ref.fits(anchor, size, Some(id)).then_some(anchor)
+        page_ref.fits(anchor, size, except).then_some(anchor)
+    }
+    /// Slot under the pointer for the widget being moved.
+    fn preview_slot(&self, position: Point<Pixels>) -> Option<usize> {
+        let id = self.moving?;
+        let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
+        let size = self
+            .layout
+            .pages
+            .get(page)?
+            .widgets
+            .iter()
+            .find(|w| w.id == id)?
+            .size;
+        self.preview_anchor(position, size, Some(id))
+    }
+    /// Slot under the pointer for a catalog widget being dragged onto the preview.
+    fn place_slot(&self, position: Point<Pixels>) -> Option<usize> {
+        let kind = self.placing?;
+        self.preview_anchor(position, kind.default_size(), None)
+    }
+    /// Place the catalog widget being dragged on the slot under the pointer.
+    fn drop_new(&mut self, position: Point<Pixels>) {
+        let Some(kind) = self.placing.take() else {
+            self.place_target = None;
+            return;
+        };
+        let target = self.place_target.take();
+        let Some(slot) = target else {
+            // A release inside the preview that found no room is worth saying;
+            // a plain click on a card (released back over the catalog) is not.
+            if self.preview.get().contains(&position) {
+                self.msg = format!("No room for {} at that spot", kind.name());
+            }
+            return;
+        };
+        let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
+        let fits = self
+            .layout
+            .pages
+            .get(page)
+            .is_some_and(|p| p.fits(slot, kind.default_size(), None));
+        if fits && let Some(id) = self.layout.add(page, slot, kind) {
+            self.sel = Some(id);
+            self.save();
+            self.sync_edge();
+            self.msg = format!("{} placed", kind.name());
+        } else {
+            self.msg = "No room for that widget there".into();
+        }
     }
     fn widget(&self, id: u64) -> Option<&Widget> {
         let (p, i) = self.layout.find(id)?;
@@ -1082,10 +1138,11 @@ impl Panel {
     }
     fn select(&mut self, id: Option<u64>) {
         self.sel = id;
-        self.adding = None;
         self.editing = None;
         self.moving = None;
         self.move_target = None;
+        self.placing = None;
+        self.place_target = None;
     }
     fn browse(&mut self, target: PickTarget, title: &'static str, dir: bool) {
         let tx = self.pick_tx.clone();

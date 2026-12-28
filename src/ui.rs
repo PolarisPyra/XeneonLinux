@@ -31,17 +31,6 @@ fn label(t: impl Into<SharedString>) -> Div {
 fn heading(t: &'static str) -> Div {
     div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t)
 }
-fn glyph_tile(kind: Kind, big: bool) -> Div {
-    div()
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .bg(rgb(SIDEBAR))
-        .size(px(if big { 46. } else { 38. }))
-        .child(icons::kind(kind).el(if big { 26. } else { 20. }, rgb(YELLOW)))
-}
 fn btn(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
@@ -354,7 +343,7 @@ impl Panel {
                 .flex_none()
                 .justify_between()
                 .child(heading("Create Widget"))
-                .child(label("Choose a widget, then select a free slot.")),
+                .child(label("Drag a widget onto the preview to place it.")),
         );
         for group in widgets::CATALOG.chunks(5) {
             let mut line = row().gap_2().flex_1().min_h_0();
@@ -373,7 +362,11 @@ impl Panel {
                         .rounded(px(7.))
                         .bg(rgb(CARD))
                         .border_1()
-                        .border_color(rgb(LINE))
+                        .border_color(rgb(if self.placing == Some(kind) {
+                            YELLOW
+                        } else {
+                            LINE
+                        }))
                         .cursor_pointer()
                         .hover(|d| d.bg(rgb(HI)).border_color(rgb(YELLOW)))
                         .child(icons::kind(kind).el(if compact { 19. } else { 24. }, rgb(YELLOW)))
@@ -383,11 +376,15 @@ impl Panel {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(kind.name()),
                         )
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            s.select(None);
-                            s.adding = Some(kind);
-                            cx.notify();
-                        })),
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, _, cx| {
+                                s.select(None);
+                                s.placing = Some(kind);
+                                s.place_target = None;
+                                cx.notify();
+                            }),
+                        ),
                 );
             }
             grid = grid.child(line);
@@ -746,44 +743,11 @@ impl Panel {
         )
     }
 
-    fn adding_panel(&self, kind: Kind, cx: &mut Context<Self>) -> Div {
-        let page = self.layout.pages.get(self.wpage);
-        let fits = page.is_some_and(|p| p.fits_for(kind));
-        let body = colx()
-            .gap_3()
-            .child(
-                row()
-                    .justify_between()
-                    .child(
-                        row()
-                            .gap_3()
-                            .child(glyph_tile(kind, true))
-                            .child(heading(kind.name())),
-                    )
-                    .child(btn("cancel-add", "Cancel", false, cx, |s, _| {
-                        s.adding = None
-                    })),
-            )
-            .child(label(kind.info()))
-            .child(label(format!(
-                "Default size: {}. {}",
-                kind.default_size().name(),
-                if fits {
-                    "Click a highlighted slot on the screen to place it."
-                } else {
-                    "There is no free spot for this size. Resize or remove a widget, or add a page."
-                }
-            )));
-        card().child(body)
-    }
-
     fn widgets(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let l = &self.layout;
         let vw = f32::from(w.viewport_size().width);
         let vh = f32::from(w.viewport_size().height);
-        let editing = self
-            .sel
-            .filter(|&id| self.widget(id).is_some() && self.adding.is_none());
+        let editing = self.sel.filter(|&id| self.widget(id).is_some());
         let available = vw - 260.;
         // Reserve space for the page toolbar, grid heading and three rows.
         let pw = available
@@ -875,48 +839,7 @@ impl Panel {
                     .left_0()
                     .size_full(),
             );
-        if let Some(kind) = self.adding {
-            for slot in 0..widgets::SLOTS {
-                let fits = l
-                    .pages
-                    .get(page)
-                    .is_some_and(|p| p.fits(slot, kind.default_size(), None));
-                if !fits {
-                    continue;
-                }
-                let (x, y, fw, fh) = render::rect(slot, kind.default_size(), l.portrait);
-                screen = screen.child(
-                    div()
-                        .id(("addslot", slot))
-                        .absolute()
-                        .left(relative(x))
-                        .top(relative(y))
-                        .w(relative(fw))
-                        .h(relative(fh))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgba(0xebe81a26))
-                        .border_2()
-                        .border_color(rgb(YELLOW))
-                        .cursor_pointer()
-                        .text_2xl()
-                        .text_color(rgb(YELLOW))
-                        .child("+")
-                        .on_click(cx.listener(move |s, _, _, cx| {
-                            if let Some(kind) = s.adding
-                                && let Some(id) = s.layout.add(page, slot, kind)
-                            {
-                                s.sel = Some(id);
-                                s.adding = None;
-                                s.save();
-                                s.sync_edge();
-                            }
-                            cx.notify();
-                        })),
-                );
-            }
-        } else if let Some(p) = l.pages.get(page) {
+        if let Some(p) = l.pages.get(page) {
             for widget in &p.widgets {
                 let wid = widget.id;
                 let (x, y, fw, fh) = render::rect(widget.slot, widget.size, l.portrait);
@@ -975,14 +898,45 @@ impl Panel {
                     );
                 }
             }
+            // While dragging a new widget from the catalog, highlight every
+            // slot it fits on this page.
+            if let Some(kind) = self.placing {
+                let size = kind.default_size();
+                let mut anchors: Vec<usize> = (0..widgets::SLOTS)
+                    .map(|slot| widgets::Page::clamp_slot(slot, size))
+                    .filter(|a| p.fits(*a, size, None))
+                    .collect();
+                anchors.sort_unstable();
+                anchors.dedup();
+                for anchor in anchors {
+                    let (x, y, fw, fh) = render::rect(anchor, size, l.portrait);
+                    let target = self.place_target == Some(anchor);
+                    screen = screen.child(
+                        div()
+                            .absolute()
+                            .left(relative(x))
+                            .top(relative(y))
+                            .w(relative(fw))
+                            .h(relative(fh))
+                            .when(target, |d| {
+                                d.border_2().border_color(rgb(YELLOW)).bg(rgba(0xebe81a33))
+                            })
+                            .when(!target, |d| {
+                                d.border_1()
+                                    .border_color(rgba(0xebe81a88))
+                                    .bg(rgba(0xebe81a14))
+                            }),
+                    );
+                }
+            }
         }
 
         let hint = if self.moving.is_some() {
             "Drop on a highlighted slot to move."
-        } else if self.adding.is_some() {
-            "Select a highlighted slot to place the widget."
+        } else if self.placing.is_some() {
+            "Drop on a highlighted slot to place the widget."
         } else {
-            "Click to configure or drag to move."
+            "Drag a widget onto the preview, or click one to configure it."
         };
         let preview = colx()
             .flex_1()
@@ -1010,8 +964,6 @@ impl Panel {
             ));
         preview.child(if let Some(id) = editing {
             self.configure(id, cx)
-        } else if let Some(kind) = self.adding {
-            self.adding_panel(kind, cx)
         } else {
             self.catalog(vh < 710., cx)
         })
@@ -1400,6 +1352,20 @@ impl Render for Panel {
                 }
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if s.placing.is_some() {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        s.placing = None;
+                        s.place_target = None;
+                        cx.notify();
+                        return;
+                    }
+                    let target = s.place_slot(e.position);
+                    if target != s.place_target {
+                        s.place_target = target;
+                        cx.notify();
+                    }
+                    return;
+                }
                 if s.moving.is_some() {
                     if e.pressed_button != Some(MouseButton::Left) {
                         s.moving = None;
@@ -1431,6 +1397,11 @@ impl Render for Panel {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
                     s.release(e.position.x, cx);
+                    if s.placing.is_some() {
+                        s.place_target = s.place_slot(e.position);
+                        s.drop_new(e.position);
+                        cx.notify();
+                    }
                     if let Some(id) = s.moving {
                         s.move_target = s.preview_slot(e.position);
                         s.drop_widget();
@@ -1446,6 +1417,11 @@ impl Render for Panel {
                     if s.moving.is_some() {
                         s.moving = None;
                         s.move_target = None;
+                        cx.notify();
+                    }
+                    if s.placing.is_some() {
+                        s.placing = None;
+                        s.place_target = None;
                         cx.notify();
                     }
                 }),
