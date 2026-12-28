@@ -357,6 +357,25 @@ impl Layout {
         });
         Some(id)
     }
+    /// Add a widget at `slot` in its kind's default size, removing any widgets
+    /// already covering that space. Returns the new widget's id and how many
+    /// existing widgets were replaced.
+    pub fn place_replacing(&mut self, page: usize, slot: usize, kind: Kind) -> Option<(u64, usize)> {
+        let want = cells(slot, kind.default_size())?;
+        let replaced = {
+            let p = self.pages.get_mut(page)?;
+            let before = p.widgets.len();
+            p.widgets.retain(|w| {
+                cells(w.slot, w.size)
+                    .unwrap_or_default()
+                    .iter()
+                    .all(|c| !want.contains(c))
+            });
+            before - p.widgets.len()
+        };
+        let id = self.add(page, slot, kind)?;
+        Some((id, replaced))
+    }
     pub fn find(&self, id: u64) -> Option<(usize, usize)> {
         self.pages
             .iter()
@@ -414,6 +433,40 @@ mod tests {
         assert_eq!(cells(2, Size::L), Some(vec![2, 3, 4, 5]));
         assert_eq!(cells(4, Size::L), None);
         assert_eq!(cells(0, Size::XL).map(|v| v.len()), Some(6));
+    }
+    #[test]
+    fn placing_replaces_what_is_underneath() {
+        let mut l = Layout::default();
+        // Fill the page completely with six small widgets.
+        for slot in 0..SLOTS {
+            l.add(0, slot, Kind::DigitalClock).unwrap();
+        }
+        assert_eq!(l.pages[0].widgets.len(), SLOTS);
+        // Media defaults to M (two cells in one column), so dropping it on
+        // slot 2 replaces the two small widgets it covers.
+        let (id, replaced) = l.place_replacing(0, 2, Kind::Media).unwrap();
+        assert_eq!(replaced, 2);
+        assert_eq!(l.pages[0].widgets.len(), SLOTS - 1);
+        let w = l.pages[0].widgets.iter().find(|w| w.id == id).unwrap();
+        assert_eq!((w.kind, w.size, w.slot), (Kind::Media, Size::M, 2));
+        // Dropping on the other two full-height anchors still replaces only
+        // what is underneath, leaving the M widget alone.
+        let (c, replaced) = l.place_replacing(0, 0, Kind::DigitalClock).unwrap();
+        assert_eq!(replaced, 1);
+        let w = l.pages[0].widgets.iter().find(|w| w.id == c).unwrap();
+        assert_eq!((w.size, w.slot), (Size::S, 0));
+        // An anchor that cannot hold the default size is refused before
+        // anything is removed.
+        let before = l.pages[0].widgets.len();
+        assert!(l.place_replacing(0, 1, Kind::Media).is_none());
+        assert_eq!(l.pages[0].widgets.len(), before);
+        // A page-filling widget takes the whole page out.
+        l.pages[0].widgets.retain(|w| w.id == id);
+        assert!(l.resize(id, Size::XL));
+        let (_, replaced) = l.place_replacing(0, 5, Kind::DigitalClock).unwrap();
+        assert_eq!(replaced, 1);
+        assert_eq!(l.pages[0].widgets.len(), 1);
+        assert_eq!(l.pages[0].widgets[0].kind, Kind::DigitalClock);
     }
     #[test]
     fn placement() {

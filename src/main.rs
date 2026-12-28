@@ -1055,13 +1055,8 @@ impl Panel {
         }
     }
     /// Anchor slot under the pointer inside the page preview for a widget of
-    /// `size`, when that spot can hold it.
-    fn preview_anchor(
-        &self,
-        position: Point<Pixels>,
-        size: widgets::Size,
-        except: Option<u64>,
-    ) -> Option<usize> {
+    /// `size`, ignoring whether the spot is free.
+    fn preview_anchor_any(&self, position: Point<Pixels>, size: widgets::Size) -> Option<usize> {
         let b = self.preview.get();
         if b.size.width <= px(0.) || b.size.height <= px(0.) {
             return None;
@@ -1071,8 +1066,6 @@ impl Panel {
         if !(0. ..=1.).contains(&fx) || !(0. ..=1.).contains(&fy) {
             return None;
         }
-        let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
-        let page_ref = self.layout.pages.get(page)?;
         let raw = if self.layout.portrait {
             ((fy * widgets::SLOTS as f32).floor() as usize).min(widgets::SLOTS - 1)
         } else {
@@ -1080,7 +1073,19 @@ impl Panel {
             let row = ((fy * widgets::ROWS as f32).floor() as usize).min(widgets::ROWS - 1);
             col * widgets::ROWS + row
         };
-        let anchor = widgets::Page::clamp_slot(raw, size);
+        Some(widgets::Page::clamp_slot(raw, size))
+    }
+    /// Anchor slot under the pointer inside the page preview for a widget of
+    /// `size`, when that spot can hold it.
+    fn preview_anchor(
+        &self,
+        position: Point<Pixels>,
+        size: widgets::Size,
+        except: Option<u64>,
+    ) -> Option<usize> {
+        let anchor = self.preview_anchor_any(position, size)?;
+        let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
+        let page_ref = self.layout.pages.get(page)?;
         page_ref.fits(anchor, size, except).then_some(anchor)
     }
     /// Slot under the pointer for the widget being moved.
@@ -1097,39 +1102,32 @@ impl Panel {
             .size;
         self.preview_anchor(position, size, Some(id))
     }
-    /// Slot under the pointer for a catalog widget being dragged onto the preview.
+    /// Slot under the pointer for a catalog widget being dragged onto the
+    /// preview. Any anchor is allowed: occupied spots are replaced on drop.
     fn place_slot(&self, position: Point<Pixels>) -> Option<usize> {
         let kind = self.placing?;
-        self.preview_anchor(position, kind.default_size(), None)
+        self.preview_anchor_any(position, kind.default_size())
     }
     /// Place the catalog widget being dragged on the slot under the pointer.
-    fn drop_new(&mut self, position: Point<Pixels>) {
+    fn drop_new(&mut self) {
         let Some(kind) = self.placing.take() else {
             self.place_target = None;
             return;
         };
         let target = self.place_target.take();
         let Some(slot) = target else {
-            // A release inside the preview that found no room is worth saying;
-            // a plain click on a card (released back over the catalog) is not.
-            if self.preview.get().contains(&position) {
-                self.msg = format!("No room for {} at that spot", kind.name());
-            }
             return;
         };
         let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
-        let fits = self
-            .layout
-            .pages
-            .get(page)
-            .is_some_and(|p| p.fits(slot, kind.default_size(), None));
-        if fits && let Some(id) = self.layout.add(page, slot, kind) {
+        if let Some((id, replaced)) = self.layout.place_replacing(page, slot, kind) {
             self.sel = Some(id);
             self.save();
             self.sync_edge();
-            self.msg = format!("{} placed", kind.name());
-        } else {
-            self.msg = "No room for that widget there".into();
+            self.msg = match replaced {
+                0 => format!("{} placed", kind.name()),
+                1 => format!("{} placed, replaced the widget there", kind.name()),
+                n => format!("{} placed, replaced {n} widgets", kind.name()),
+            };
         }
     }
     fn widget(&self, id: u64) -> Option<&Widget> {

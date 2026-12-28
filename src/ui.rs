@@ -899,12 +899,12 @@ impl Panel {
                 }
             }
             // While dragging a new widget from the catalog, highlight every
-            // slot it fits on this page.
+            // anchor it can land on, then mark what the target slot would
+            // replace (drawn on top so the label stays readable).
             if let Some(kind) = self.placing {
                 let size = kind.default_size();
                 let mut anchors: Vec<usize> = (0..widgets::SLOTS)
                     .map(|slot| widgets::Page::clamp_slot(slot, size))
-                    .filter(|a| p.fits(*a, size, None))
                     .collect();
                 anchors.sort_unstable();
                 anchors.dedup();
@@ -919,7 +919,7 @@ impl Panel {
                             .w(relative(fw))
                             .h(relative(fh))
                             .when(target, |d| {
-                                d.border_2().border_color(rgb(YELLOW)).bg(rgba(0xebe81a33))
+                                d.border_2().border_color(rgb(YELLOW)).bg(rgba(0xebe81a26))
                             })
                             .when(!target, |d| {
                                 d.border_1()
@@ -928,13 +928,52 @@ impl Panel {
                             }),
                     );
                 }
+                if let Some(target) = self.place_target
+                    && let Some(want) = widgets::cells(target, size)
+                {
+                    for widget in &p.widgets {
+                        let covered = widgets::cells(widget.slot, widget.size)
+                            .unwrap_or_default()
+                            .iter()
+                            .any(|c| want.contains(c));
+                        if !covered {
+                            continue;
+                        }
+                        let (x, y, fw, fh) = render::rect(widget.slot, widget.size, l.portrait);
+                        screen = screen.child(
+                            div()
+                                .absolute()
+                                .left(relative(x))
+                                .top(relative(y))
+                                .w(relative(fw))
+                                .h(relative(fh))
+                                .border_2()
+                                .border_color(rgb(0xff6b5b))
+                                .bg(rgba(0x2a1412d9))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded(px(4.))
+                                        .bg(rgb(0xff6b5b))
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0x1f1f1f))
+                                        .child("Replace"),
+                                ),
+                        );
+                    }
+                }
             }
         }
 
         let hint = if self.moving.is_some() {
             "Drop on a highlighted slot to move."
         } else if self.placing.is_some() {
-            "Drop on a highlighted slot to place the widget."
+            "Drop on the preview to place it. Occupied slots are replaced."
         } else {
             "Drag a widget onto the preview, or click one to configure it."
         };
@@ -1399,7 +1438,7 @@ impl Render for Panel {
                     s.release(e.position.x, cx);
                     if s.placing.is_some() {
                         s.place_target = s.place_slot(e.position);
-                        s.drop_new(e.position);
+                        s.drop_new();
                         cx.notify();
                     }
                     if let Some(id) = s.moving {
