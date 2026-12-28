@@ -675,10 +675,27 @@ fn gauge(b: Bounds<Pixels>, ratio: f32, color: Rgba, win: &mut Window) {
 fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
     let l = c.live;
     let tall = tile.1 > tile.0 * 0.6;
-    let art_size = if tall {
-        (tile.0 - 48.).min(tile.1 * 0.55)
+    // Every text block sets an explicit compact line height, so the whole
+    // stack can be measured up front: the artwork takes whatever height is
+    // left and the transport controls always stay inside the tile.
+    let pad = 24.;
+    let gap = 28.;
+    let info_gap = 10.;
+    let bar_h = 6.;
+    let line = 1.18;
+    let (f_title, f_artist, f_time) = (34., 24., 18.);
+    let ctl = if tall {
+        (tile.1 * 0.16).clamp(44., 76.)
     } else {
-        tile.1 - 48.
+        (tile.1 * 0.2).clamp(52., 96.)
+    };
+    let info_h =
+        f_title * line + f_artist * line + bar_h + f_time * line + ctl + info_gap * 4.;
+    let art_size = if tall {
+        let room = tile.1 - 2. * pad - gap - info_h;
+        room.min(tile.0 - 2. * pad).clamp(48., (tile.1 * 0.55).max(48.))
+    } else {
+        (tile.1 - 2. * pad).min(tile.0 - 2. * pad - gap)
     };
     let art = div()
         .flex_none()
@@ -701,7 +718,6 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         0.
     };
     let mmss = |s: f32| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
-    let ctl = (tile.1 * 0.2).clamp(52., 96.);
     let (p1, p2, p3) = (l.player.clone(), l.player.clone(), l.player.clone());
     let info = div()
         .flex_1()
@@ -709,17 +725,19 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .flex()
         .flex_col()
         .justify_center()
-        .gap(c.px(10.))
+        .gap(c.px(info_gap))
         .child(
             div()
-                .text_size(c.font(34.))
+                .text_size(c.font(f_title))
+                .line_height(relative(line))
                 .font_weight(FontWeight::BOLD)
                 .truncate()
                 .child(l.title.clone()),
         )
         .child(
             div()
-                .text_size(c.font(24.))
+                .text_size(c.font(f_artist))
+                .line_height(relative(line))
                 .text_color(c.dim())
                 .truncate()
                 .child(if l.album.is_empty() {
@@ -731,7 +749,7 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .child(
             div()
                 .w_full()
-                .h(c.px(6.))
+                .h(c.px(bar_h))
                 .rounded_full()
                 .bg(c.faint())
                 .child(
@@ -746,13 +764,16 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             div()
                 .flex()
                 .justify_between()
-                .text_size(c.font(18.))
+                .text_size(c.font(f_time))
+                .line_height(relative(line))
                 .text_color(c.dim())
                 .child(mmss(l.position))
                 .child(mmss(l.length)),
         )
         .child(
             div()
+                .flex_none()
+                .w_full()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -787,7 +808,11 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                     move || crate::live::media(p3.clone(), "Next"),
                 )),
         );
-    let body = div().size_full().p(c.px(24.)).flex().gap(c.px(28.));
+    let body = div()
+        .size_full()
+        .p(c.px(pad))
+        .flex()
+        .gap(c.px(gap));
     if tall {
         body.flex_col()
             .items_center()
