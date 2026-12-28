@@ -29,6 +29,13 @@ impl Ctx<'_> {
     fn px(&self, v: f32) -> Pixels {
         px(v * self.scale)
     }
+    fn font(&self, v: f32) -> Pixels {
+        if self.interactive {
+            self.px(v)
+        } else {
+            px((v * self.scale).round().max(10.))
+        }
+    }
     fn fg(&self) -> Rgba {
         rgb(self.theme.text)
     }
@@ -119,7 +126,7 @@ fn button(c: &Ctx, id: String, icon: Icon, size: f32, f: impl Fn() + 'static) ->
 
 fn title(c: &Ctx, t: impl Into<SharedString>) -> Div {
     div()
-        .text_size(c.px(22.))
+        .text_size(c.font(22.))
         .text_color(c.dim())
         .font_weight(FontWeight::MEDIUM)
         .truncate()
@@ -137,11 +144,11 @@ fn empty(c: &Ctx, kind: Kind, hint: &'static str) -> Div {
         .child(icons::kind(kind).el(64. * c.scale, c.accent()))
         .child(
             div()
-                .text_size(c.px(26.))
+                .text_size(c.font(26.))
                 .text_color(c.fg())
                 .child(kind.name()),
         )
-        .child(div().text_size(c.px(20.)).text_color(c.dim()).child(hint))
+        .child(div().text_size(c.font(20.)).text_color(c.dim()).child(hint))
 }
 
 fn image(path: PathBuf, fill: bool) -> Img {
@@ -183,14 +190,14 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                         .gap(c.px(8.))
                         .child(
                             div()
-                                .text_size(c.px(big))
+                                .text_size(c.font(big))
                                 .font_weight(FontWeight::BOLD)
                                 .line_height(relative(1.))
                                 .child(time),
                         )
                         .child(
                             div()
-                                .text_size(c.px(big * 0.3))
+                                .text_size(c.font(big * 0.3))
                                 .text_color(c.accent())
                                 .child(suffix),
                         ),
@@ -198,7 +205,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .child(
                     div()
                         .mt(c.px(big * 0.12))
-                        .text_size(c.px((big * 0.2).max(20.)))
+                        .text_size(c.font((big * 0.2).max(20.)))
                         .text_color(c.dim())
                         .child(c.now.format("%A, %B %-d").to_string()),
                 )
@@ -213,7 +220,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             for ch in time.chars() {
                 row = row.child(if ch == ':' {
                     div()
-                        .text_size(c.px(cell * 0.6))
+                        .text_size(c.font(cell * 0.6))
                         .text_color(c.accent())
                         .child(":")
                 } else {
@@ -226,7 +233,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(c.px(cell * 0.78))
+                        .text_size(c.font(cell * 0.78))
                         .font_weight(FontWeight::BOLD)
                         .child(ch.to_string())
                         .child(
@@ -250,7 +257,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .child(row)
                 .child(
                     div()
-                        .text_size(c.px((cell * 0.16).max(18.)))
+                        .text_size(c.font((cell * 0.16).max(18.)))
                         .text_color(c.dim())
                         .child(c.now.format("%a %-d %b").to_string().to_uppercase()),
                 )
@@ -413,7 +420,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                                         .justify_center()
                                         .child(
                                             div()
-                                                .text_size(c.px(ring * 0.22))
+                                                .text_size(c.font(ring * 0.22))
                                                 .font_weight(FontWeight::BOLD)
                                                 .child(
                                                     v.map(|v| format!("{v:.0}"))
@@ -422,7 +429,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                                         )
                                         .child(
                                             div()
-                                                .text_size(c.px(ring * 0.09))
+                                                .text_size(c.font(ring * 0.09))
                                                 .text_color(c.dim())
                                                 .child(format!(
                                                     "{} {}",
@@ -472,7 +479,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .text_size(c.px(icon * 0.5))
+                                .text_size(c.font(icon * 0.5))
                                 .child(app.name.chars().next().unwrap_or('?').to_string())
                                 .into_any_element(),
                         })
@@ -481,7 +488,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                                 .w_full()
                                 .text_center()
                                 .truncate()
-                                .text_size(c.px(20.))
+                                .text_size(c.font(20.))
                                 .child(app.name.clone()),
                         );
                     grid = grid.child(if c.interactive {
@@ -527,7 +534,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             for l in lines.iter().skip(lines.len().saturating_sub(fit)) {
                 list = list.child(
                     div()
-                        .text_size(c.px(size))
+                        .text_size(c.font(size))
                         .line_height(relative(1.35))
                         .child(
                             div()
@@ -568,7 +575,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             if notes.is_empty() {
                 list = list.child(
                     div()
-                        .text_size(c.px(22.))
+                        .text_size(c.font(22.))
                         .text_color(c.dim())
                         .child("No notifications yet"),
                 );
@@ -584,21 +591,21 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                         .gap(c.px(4.))
                         .child(
                             div()
-                                .text_size(c.px(17.))
+                                .text_size(c.font(17.))
                                 .text_color(c.accent())
                                 .truncate()
                                 .child(n.app.to_uppercase()),
                         )
                         .child(
                             div()
-                                .text_size(c.px(22.))
+                                .text_size(c.font(22.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .truncate()
                                 .child(n.summary.clone()),
                         )
                         .child(
                             div()
-                                .text_size(c.px(19.))
+                                .text_size(c.font(19.))
                                 .text_color(c.dim())
                                 .truncate()
                                 .child(n.body.clone()),
@@ -626,7 +633,7 @@ fn value(c: &Ctx, sensor: Sensor, size: f32) -> Div {
         .gap(c.px(6.))
         .child(
             div()
-                .text_size(c.px(size))
+                .text_size(c.font(size))
                 .font_weight(FontWeight::BOLD)
                 .line_height(relative(1.))
                 .child(
@@ -638,7 +645,7 @@ fn value(c: &Ctx, sensor: Sensor, size: f32) -> Div {
         )
         .child(
             div()
-                .text_size(c.px(size * 0.38))
+                .text_size(c.font(size * 0.38))
                 .text_color(c.accent())
                 .child(sensor.unit()),
         )
@@ -682,7 +689,7 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .flex()
         .items_center()
         .justify_center()
-        .text_size(c.px(art_size * 0.35))
+        .text_size(c.font(art_size * 0.35))
         .text_color(c.dim())
         .child(match l.art.clone() {
             Some(p) => image(p, true).into_any_element(),
@@ -705,14 +712,14 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .gap(c.px(10.))
         .child(
             div()
-                .text_size(c.px(34.))
+                .text_size(c.font(34.))
                 .font_weight(FontWeight::BOLD)
                 .truncate()
                 .child(l.title.clone()),
         )
         .child(
             div()
-                .text_size(c.px(24.))
+                .text_size(c.font(24.))
                 .text_color(c.dim())
                 .truncate()
                 .child(if l.album.is_empty() {
@@ -739,7 +746,7 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             div()
                 .flex()
                 .justify_between()
-                .text_size(c.px(18.))
+                .text_size(c.font(18.))
                 .text_color(c.dim())
                 .child(mmss(l.position))
                 .child(mmss(l.length)),
@@ -860,7 +867,7 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                     div()
                         .w(c.px(170.))
                         .truncate()
-                        .text_size(c.px(22.))
+                        .text_size(c.font(22.))
                         .child(name),
                 )
                 .child(bar)
@@ -868,7 +875,7 @@ fn volume(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                     div()
                         .w(c.px(64.))
                         .text_right()
-                        .text_size(c.px(20.))
+                        .text_size(c.font(20.))
                         .text_color(c.dim())
                         .child(if muted {
                             "Muted".into()
@@ -1597,7 +1604,7 @@ fn channel_strip(
             div()
                 .min_w_0()
                 .truncate()
-                .text_size(c.px(f_name))
+                .text_size(c.font(f_name))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(name_color)
                 .child(name_text),
@@ -1654,7 +1661,7 @@ fn channel_strip(
                 .w_full()
                 .truncate()
                 .text_center()
-                .text_size(c.px(f_sub))
+                .text_size(c.font(f_sub))
                 .text_color(vtext(V_DIM))
                 .child(subtitle_text),
         );
@@ -1668,7 +1675,7 @@ fn channel_strip(
     if !tight {
         header = header.child(
             div()
-                .text_size(c.px(f_label))
+                .text_size(c.font(f_label))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if ch.muted && !ch.empty {
                     vtext(V_AMBER)
@@ -1713,7 +1720,7 @@ fn channel_strip(
         .child(
             div()
                 .line_height(relative(1.))
-                .text_size(c.px(f_db))
+                .text_size(c.font(f_db))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if ch.muted {
                     vtext(V_DIM)
@@ -1724,7 +1731,7 @@ fn channel_strip(
         )
         .child(
             div()
-                .text_size(c.px(f_unit))
+                .text_size(c.font(f_unit))
                 .text_color(vtext(V_DIM))
                 .child("dB"),
         );
@@ -1753,7 +1760,7 @@ fn channel_strip(
         .border_color(rgb(V_LINE))
         .child(
             div()
-                .text_size(c.px(if compact { 11. } else { 13. }))
+                .text_size(c.font(if compact { 11. } else { 13. }))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(vtext(V_DIM))
                 .child(if ch.empty {
@@ -1906,7 +1913,7 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .w_full()
                 .truncate()
                 .text_left()
-                .text_size(c.px(f_track))
+                .text_size(c.font(f_track))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if has_media {
                     vtext(V_TEXT)
@@ -1921,7 +1928,7 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .w_full()
                 .truncate()
                 .text_left()
-                .text_size(c.px(f_artist))
+                .text_size(c.font(f_artist))
                 .text_color(vtext(0x8a8a90))
                 .child(now_artist),
         );
@@ -1954,7 +1961,7 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         )
         .child(
             div()
-                .text_size(c.px(if compact { 12. } else { 15. }))
+                .text_size(c.font(if compact { 12. } else { 15. }))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(pill_color))
                 .child(pill_label),
@@ -2002,7 +2009,7 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .child(Icon::Faders.el(f_title * c.scale * 0.9, rgb(V_AMBER)))
         .child(
             div()
-                .text_size(c.px(f_title))
+                .text_size(c.font(f_title))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(vtext(V_TEXT))
                 .child("Volume Mixer"),
@@ -2086,14 +2093,14 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .gap(c.px(2.))
                 .child(
                     div()
-                        .text_size(c.px(if compact { 18. } else { 24. }))
+                        .text_size(c.font(if compact { 18. } else { 24. }))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(vtext(V_TEXT2))
                         .child(format!("+{extra}")),
                 )
                 .child(
                     div()
-                        .text_size(c.px(if compact { 12. } else { 14. }))
+                        .text_size(c.font(if compact { 12. } else { 14. }))
                         .text_color(vtext(V_DIM))
                         .child("more"),
                 ),
@@ -2187,7 +2194,7 @@ fn web(w: &Widget, c: &Ctx) -> AnyElement {
                         .py(c.px(4.))
                         .rounded(c.px(8.))
                         .bg(rgba(0x000000aa))
-                        .text_size(c.px(22.))
+                        .text_size(c.font(22.))
                         .truncate()
                         .child(s.path.clone()),
                 ),

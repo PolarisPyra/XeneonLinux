@@ -348,131 +348,51 @@ impl Panel {
             )
     }
 
-    /// Height of one Create Widget entry.
-    const CATALOG_ROW: f32 = 68.;
-    /// Gap between Create Widget entries.
-    const CATALOG_GAP: f32 = 8.;
-
-    /// Entries that fit in a measured list height.
-    fn catalog_per_page(list_h: f32) -> usize {
-        let pitch = Self::CATALOG_ROW + Self::CATALOG_GAP;
-        let rows = ((list_h + Self::CATALOG_GAP) / pitch).floor() as usize;
-        rows.clamp(1, widgets::CATALOG.len())
-    }
-
-    fn catalog(&self, capacity: usize, _list_h: f32, cx: &mut Context<Self>) -> Div {
-        let total = widgets::CATALOG.len();
-        let capacity = capacity.max(1);
-        // Balance the pages: spread the widgets evenly over the pages the
-        // capacity needs, so the last page is not a sparse leftover.
-        let pages = total.div_ceil(capacity);
-        let per_page = total.div_ceil(pages);
-        let page = self.cat_page.min(pages.saturating_sub(1));
-        // Rows keep their compact fixed height and gap; the block is centred in
-        // the measured list box so any leftover space is split above and below
-        // rather than opening gaps between entries.
-        let row_h = Self::CATALOG_ROW;
-        let mut rows = div().flex().flex_col().gap_2().justify_center().h_full();
-        for kind in widgets::CATALOG
-            .iter()
-            .skip(page * per_page)
-            .take(per_page)
-            .copied()
-        {
-            rows = rows.child(
-                div()
-                    .id(format!("cat-{}", kind as usize))
-                    .h(px(row_h))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_2()
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(HI)))
-                    .child(glyph_tile(kind, false))
-                    .child(
-                        colx()
-                            .gap_0p5()
-                            .min_w_0()
-                            .flex_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .truncate()
-                                    .child(kind.name()),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .truncate()
-                                    .child(kind.info()),
-                            ),
-                    )
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.select(None);
-                        s.adding = Some(kind);
-                        cx.notify();
-                    })),
-            );
+    fn catalog(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let mut grid = colx().flex_1().min_h_0().gap_2().child(
+            row()
+                .flex_none()
+                .justify_between()
+                .child(heading("Create Widget"))
+                .child(label("Choose a widget, then select a free slot.")),
+        );
+        for group in widgets::CATALOG.chunks(5) {
+            let mut line = row().gap_2().flex_1().min_h_0();
+            for &kind in group {
+                line = line.child(
+                    div()
+                        .id(format!("cat-{}", kind as usize))
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .rounded(px(7.))
+                        .bg(rgb(CARD))
+                        .border_1()
+                        .border_color(rgb(LINE))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(rgb(HI)).border_color(rgb(YELLOW)))
+                        .child(icons::kind(kind).el(if compact { 19. } else { 24. }, rgb(YELLOW)))
+                        .child(
+                            div()
+                                .text_size(px(if compact { 13. } else { 14. }))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(kind.name()),
+                        )
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            s.select(None);
+                            s.adding = Some(kind);
+                            cx.notify();
+                        })),
+                );
+            }
+            grid = grid.child(line);
         }
-        // The rows live in a fixed-height box: it takes whatever space the card
-        // has left, clips anything extra, and reports its height so the next
-        // frame shows exactly as many rows as fit.
-        let cat_h = self.cat_h.clone();
-        let list = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_hidden()
-            // Measuring canvas first so it sits behind the rows and never
-            // intercepts their clicks.
-            .child(
-                canvas(
-                    move |b, _, _| cat_h.set(f32::from(b.size.height)),
-                    |_, _, _, _| {},
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            )
-            .child(rows);
-        let mut body = colx()
-            .gap_2()
-            .h_full()
-            .min_h_0()
-            .child(heading("Create Widget"))
-            .child(label(
-                "Choose a widget type, then place it on the Edge screen.",
-            ))
-            .child(list);
-        if pages > 1 {
-            body = body.child(
-                row()
-                    .flex_none()
-                    .justify_between()
-                    .child(btn("cat-prev", "‹ Prev", false, cx, move |s, _| {
-                        s.cat_page = s.cat_page.saturating_sub(1);
-                    }))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                        "{}–{} of {}  ·  Page {} of {}",
-                        page * per_page + 1,
-                        ((page + 1) * per_page).min(total),
-                        total,
-                        page + 1,
-                        pages
-                    )))
-                    .child(btn("cat-next", "Next ›", false, cx, move |s, _| {
-                        s.cat_page = (s.cat_page + 1).min(pages - 1);
-                    })),
-            );
-        }
-        card().h_full().min_h_0().child(body)
+        grid
     }
 
     fn settings(&self, id: u64, kind: Kind, cx: &mut Context<Self>) -> Div {
@@ -577,7 +497,7 @@ impl Panel {
                 c = c.child(label("Reads public chat anonymously."));
             }
             Kind::LaunchApp => {
-                c = c.child(label("Apps"));
+                c = c.child(label("Assigned apps"));
                 if s.apps.is_empty() {
                     c = c.child(label("No apps added yet."));
                 }
@@ -602,7 +522,8 @@ impl Panel {
                             )),
                     );
                 }
-                c = c.child(self.field(
+                let assigned = c;
+                c = colx().gap_2().child(self.field(
                     format!("apps-{id}"),
                     Edit::Apps,
                     &self.app_query,
@@ -654,15 +575,31 @@ impl Panel {
                             })),
                     );
                 }
-                if count > 0 {
-                    c = c.child(
+                c = c.child(if count > 0 {
+                    list
+                } else {
+                    label("No matching apps")
+                });
+                return div()
+                    .flex()
+                    .gap_2()
+                    .h_full()
+                    .child(
                         div()
-                            .id(format!("applist-{id}"))
-                            .max_h(px(220.))
+                            .id(("assigned", id))
+                            .flex_1()
+                            .min_w_0()
                             .overflow_y_scroll()
-                            .child(list),
+                            .child(card().min_h_full().child(assigned)),
+                    )
+                    .child(
+                        div()
+                            .id(("applist", id))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .child(card().child(c)),
                     );
-                }
             }
             Kind::SensorChart => {
                 c = c.child(label("Sensor"));
@@ -751,23 +688,11 @@ impl Panel {
         chips
     }
 
-    fn configure(&self, id: u64, per_page: usize, list_h: f32, cx: &mut Context<Self>) -> Div {
+    fn configure(&self, id: u64, cx: &mut Context<Self>) -> Div {
         let Some(w) = self.widget(id) else {
-            return self.catalog(per_page, list_h, cx);
+            return div();
         };
         let (kind, size, slot) = (w.kind, w.size, w.slot);
-        let mut body = colx().gap_4().child(
-            row()
-                .justify_between()
-                .child(
-                    row()
-                        .gap_3()
-                        .child(glyph_tile(kind, true))
-                        .child(heading(kind.name())),
-                )
-                .child(btn(("done", id), "Done", false, cx, |s, _| s.select(None))),
-        );
-        body = body.child(self.settings(id, kind, cx));
         let mut sizes = row().gap_2();
         for s in SIZES {
             sizes = sizes.child(btn(
@@ -785,26 +710,40 @@ impl Panel {
                 },
             ));
         }
-        body = body
-            .child(colx().gap_1().child(label("Size")).child(sizes))
-            .child(
-                row()
-                    .justify_between()
-                    .child(label(format!("Anchor slot {}", slot + 1)))
-                    .child(btn(
-                        ("delete", id),
-                        "Delete Widget",
-                        false,
-                        cx,
-                        move |s, _| {
-                            s.layout.remove(id);
-                            s.select(None);
-                            s.save();
-                            s.sync_edge();
-                        },
-                    )),
-            );
-        card().child(body)
+        let header = row()
+            .flex_none()
+            .gap_2()
+            .child(icons::kind(kind).el(22., rgb(YELLOW)))
+            .child(div().flex_1().truncate().child(heading(kind.name())))
+            .child(label(format!("Slot {}", slot + 1)))
+            .child(sizes)
+            .child(btn(
+                ("delete", id),
+                "Delete Widget",
+                false,
+                cx,
+                move |s, _| {
+                    s.layout.remove(id);
+                    s.select(None);
+                    s.save();
+                    s.sync_edge();
+                },
+            ))
+            .child(btn(("done", id), "Done", true, cx, |s, _| s.select(None)));
+        let settings = self.settings(id, kind, cx);
+        let settings = if kind == Kind::LaunchApp {
+            settings
+        } else {
+            card().min_h_full().child(settings)
+        };
+        colx().flex_1().min_h_0().gap_2().child(header).child(
+            div()
+                .id(("settings", id))
+                .min_h_0()
+                .flex_1()
+                .overflow_y_scroll()
+                .child(settings),
+        )
     }
 
     fn adding_panel(&self, kind: Kind, cx: &mut Context<Self>) -> Div {
@@ -838,29 +777,18 @@ impl Panel {
         card().child(body)
     }
 
-    fn side(&self, per_page: usize, list_h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
-        let catalog = self.adding.is_none() && self.sel.is_none();
-        let inner = if let Some(kind) = self.adding {
-            self.adding_panel(kind, cx)
-        } else if let Some(id) = self.sel {
-            self.configure(id, per_page, list_h, cx)
-        } else {
-            self.catalog(per_page, list_h, cx)
-        };
-        div()
-            .id("side")
-            .flex_none()
-            .w(px(400.))
-            .h_full()
-            .min_h_0()
-            .when(!catalog, |d| d.overflow_y_scroll())
-            .child(inner)
-    }
-
     fn widgets(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let l = &self.layout;
         let vw = f32::from(w.viewport_size().width);
-        let pw = (vw - 220. - 400. - 120.).clamp(240., 1200.);
+        let vh = f32::from(w.viewport_size().height);
+        let editing = self
+            .sel
+            .filter(|&id| self.widget(id).is_some() && self.adding.is_none());
+        let available = vw - 260.;
+        // Reserve space for the page toolbar, grid heading and three rows.
+        let pw = available
+            .min(((vh - 128.) * 0.405).min(470.) * render::EDGE.0 / render::EDGE.1)
+            .max(1.);
         let scale = pw / render::EDGE.0;
         let ph = render::EDGE.1 * scale;
         let page = self.wpage.min(l.pages.len().saturating_sub(1));
@@ -878,7 +806,12 @@ impl Panel {
             state: Some(self.state.clone()),
         };
         // Page tabs
-        let mut pages = row().gap_2();
+        let mut pages = row()
+            .id("page-tabs")
+            .min_w_0()
+            .flex_1()
+            .overflow_x_scroll()
+            .gap_2();
         for i in 0..l.pages.len() {
             pages = pages.child(btn(
                 ("wpage", i),
@@ -902,14 +835,24 @@ impl Panel {
             s.save();
             s.sync_edge();
         }));
-        let header = row().justify_between().child(pages).child(label(format!(
-            "{} × {} · {} · {} page{}",
-            render::EDGE.0 as u32,
-            render::EDGE.1 as u32,
-            if l.portrait { "Portrait" } else { "Landscape" },
-            l.pages.len(),
-            if l.pages.len() == 1 { "" } else { "s" }
-        )));
+        let header = row().flex_none().child(pages).when(l.pages.len() > 1, |d| {
+            d.child(btn(
+                "remove-page",
+                format!("Remove Page {}", page + 1),
+                false,
+                cx,
+                move |s, _| {
+                    if s.layout.pages.len() > 1 && page < s.layout.pages.len() {
+                        s.layout.pages.remove(page);
+                        s.wpage = page.min(s.layout.pages.len() - 1);
+                        s.layout.active_page = s.wpage;
+                        s.select(None);
+                        s.save();
+                        s.sync_edge();
+                    }
+                },
+            ))
+        });
 
         // Screen preview with edit overlays. The canvas records the preview bounds
         // so drags can be translated into grid slots.
@@ -994,7 +937,6 @@ impl Panel {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, _, _, cx| {
-                                s.select(Some(wid));
                                 s.moving = Some(wid);
                                 s.move_target = Some(slot);
                                 cx.notify();
@@ -1035,71 +977,44 @@ impl Panel {
             }
         }
 
-        let mut left = colx().gap_3().child(header).child(screen);
-        {
-            let mut remove = row().gap_2();
-            for (i, pg) in l.pages.iter().enumerate() {
-                remove = remove.child(btn(
-                    ("delpage", i),
-                    format!("Remove Page {} ({})", i + 1, pg.widgets.len()),
-                    false,
-                    cx,
-                    move |s, _| {
-                        if s.layout.pages.len() <= 1 {
-                            s.msg = "Keep at least one page".into();
-                        } else {
-                            s.layout.pages.remove(i);
-                            let last = s.layout.pages.len() - 1;
-                            s.wpage = s.wpage.min(last);
-                            s.layout.active_page = s.layout.active_page.min(last);
-                            s.select(None);
-                            s.save();
-                            s.sync_edge();
-                        }
-                    },
-                ));
-            }
-            left = left.child(remove);
-        }
-        left = left.child(if self.moving.is_some() {
-            label("Drop the widget on a highlighted slot to move it.")
-        } else if l.show {
-            label("Click a widget to configure it, or drag it to another slot.")
+        let hint = if self.moving.is_some() {
+            "Drop on a highlighted slot to move."
+        } else if self.adding.is_some() {
+            "Select a highlighted slot to place the widget."
         } else {
-            row()
-                .justify_between()
-                .child(label("The widget screen is off."))
-                .child(btn("show-on", "Show on Edge", true, cx, |s, _| {
-                    s.layout.show = true;
-                    s.save();
-                    s.sync_edge();
-                    s.msg = "Widget display started".into();
-                }))
-        });
-
-        // The Create Widget list sizes itself from its measured height on the
-        // following frame; until then estimate from the window height.
-        let measured = self.cat_h.get();
-        let est = (f32::from(w.viewport_size().height) - 232.).max(Self::CATALOG_ROW);
-        let list_h = if measured > 0. { measured } else { est };
-        let per_page = Self::catalog_per_page(list_h);
-        div()
-            .flex()
-            .gap_5()
+            "Click to configure or drag to move."
+        };
+        let preview = colx()
             .flex_1()
-            .min_h_0()
-            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(header)
             .child(
                 div()
-                    .id("widgets-left")
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(left),
+                    .flex()
+                    .flex_none()
+                    .justify_center()
+                    .bg(rgb(FIELD))
+                    .rounded_lg()
+                    .child(screen),
             )
-            .child(self.side(per_page, list_h, cx))
+            .child(row().flex_none().justify_between().child(label(hint)).when(
+                available > 540.,
+                |d| {
+                    d.child(label(if l.portrait {
+                        "720 × 2560 · Portrait"
+                    } else {
+                        "2560 × 720 · Landscape"
+                    }))
+                },
+            ));
+        preview.child(if let Some(id) = editing {
+            self.configure(id, cx)
+        } else if let Some(kind) = self.adding {
+            self.adding_panel(kind, cx)
+        } else {
+            self.catalog(vh < 710., cx)
+        })
     }
 
     fn screen_setup(&self, cx: &mut Context<Self>) -> Div {
@@ -1408,8 +1323,6 @@ impl Render for Panel {
             3 => self.picture(cx),
             _ => self.profiles(cx),
         };
-        // Widgets manages its own scrolling columns so the Create Widget list
-        // always fits the window; other tabs scroll as one page.
         let body = div().id("body").flex_1().min_h_0().p_5();
         let body = if self.tab == 0 {
             body.flex().flex_col().child(content)
@@ -1518,9 +1431,10 @@ impl Render for Panel {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
                     s.release(e.position.x, cx);
-                    if s.moving.is_some() {
+                    if let Some(id) = s.moving {
                         s.move_target = s.preview_slot(e.position);
                         s.drop_widget();
+                        s.select(Some(id));
                         cx.notify();
                     }
                 }),

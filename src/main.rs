@@ -499,15 +499,11 @@ struct Panel {
     cfg_checked: Instant,
     /// Preview bounds, set by the screen preview canvas each frame.
     preview: Rc<Cell<Bounds<Pixels>>>,
-    /// Height of the Create Widget list area, measured by its canvas each frame.
-    pub(crate) cat_h: Rc<Cell<f32>>,
     /// Widget being dragged to a new slot, and the slot under the pointer.
     moving: Option<u64>,
     move_target: Option<usize>,
     tab: usize,
     wpage: usize,
-    /// Current page of the Create Widget catalog.
-    pub(crate) cat_page: usize,
     sel: Option<u64>,
     adding: Option<Kind>,
     editing: Option<Edit>,
@@ -812,12 +808,10 @@ impl Panel {
             cfg_mtime: fs::metadata(path()).and_then(|m| m.modified()).ok(),
             cfg_checked: Instant::now(),
             preview: Rc::new(Cell::new(Bounds::default())),
-            cat_h: Rc::new(Cell::new(0.)),
             moving: None,
             move_target: None,
             tab: 0,
             wpage: layout_page,
-            cat_page: 0,
             sel: None,
             adding: None,
             editing: None,
