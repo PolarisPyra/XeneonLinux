@@ -360,23 +360,19 @@ impl Panel {
         rows.clamp(1, widgets::CATALOG.len())
     }
 
-    fn catalog(&self, capacity: usize, cx: &mut Context<Self>) -> Div {
+    fn catalog(&self, capacity: usize, _list_h: f32, cx: &mut Context<Self>) -> Div {
         let total = widgets::CATALOG.len();
         let capacity = capacity.max(1);
         // Balance the pages: spread the widgets evenly over the pages the
-        // capacity needs, so the last page is not a sparse leftover and every
-        // page fills the list box the same way.
+        // capacity needs, so the last page is not a sparse leftover.
         let pages = total.div_ceil(capacity);
         let per_page = total.div_ceil(pages);
         let page = self.cat_page.min(pages.saturating_sub(1));
-        let count = per_page.min(total - page * per_page);
-        // On a full page, spread the leftover pixels between rows so the list
-        // fills its box evenly instead of leaving a gap above the pager.
-        let mut rows = if count == per_page && count > 1 {
-            div().h_full().flex().flex_col().justify_between()
-        } else {
-            div().flex().flex_col().gap_2()
-        };
+        // Rows keep their compact fixed height and gap; the block is centred in
+        // the measured list box so any leftover space is split above and below
+        // rather than opening gaps between entries.
+        let row_h = Self::CATALOG_ROW;
+        let mut rows = div().flex().flex_col().gap_2().justify_center().h_full();
         for kind in widgets::CATALOG
             .iter()
             .skip(page * per_page)
@@ -386,7 +382,7 @@ impl Panel {
             rows = rows.child(
                 div()
                     .id(format!("cat-{}", kind as usize))
-                    .h(px(Self::CATALOG_ROW))
+                    .h(px(row_h))
                     .w_full()
                     .flex()
                     .items_center()
@@ -755,9 +751,9 @@ impl Panel {
         chips
     }
 
-    fn configure(&self, id: u64, per_page: usize, cx: &mut Context<Self>) -> Div {
+    fn configure(&self, id: u64, per_page: usize, list_h: f32, cx: &mut Context<Self>) -> Div {
         let Some(w) = self.widget(id) else {
-            return self.catalog(per_page, cx);
+            return self.catalog(per_page, list_h, cx);
         };
         let (kind, size, slot) = (w.kind, w.size, w.slot);
         let mut body = colx().gap_4().child(
@@ -842,14 +838,14 @@ impl Panel {
         card().child(body)
     }
 
-    fn side(&self, per_page: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn side(&self, per_page: usize, list_h: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let catalog = self.adding.is_none() && self.sel.is_none();
         let inner = if let Some(kind) = self.adding {
             self.adding_panel(kind, cx)
         } else if let Some(id) = self.sel {
-            self.configure(id, per_page, cx)
+            self.configure(id, per_page, list_h, cx)
         } else {
-            self.catalog(per_page, cx)
+            self.catalog(per_page, list_h, cx)
         };
         div()
             .id("side")
@@ -1085,7 +1081,8 @@ impl Panel {
         // following frame; until then estimate from the window height.
         let measured = self.cat_h.get();
         let est = (f32::from(w.viewport_size().height) - 232.).max(Self::CATALOG_ROW);
-        let per_page = Self::catalog_per_page(if measured > 0. { measured } else { est });
+        let list_h = if measured > 0. { measured } else { est };
+        let per_page = Self::catalog_per_page(list_h);
         div()
             .flex()
             .gap_5()
@@ -1102,7 +1099,7 @@ impl Panel {
                     .overflow_y_scroll()
                     .child(left),
             )
-            .child(self.side(per_page, cx))
+            .child(self.side(per_page, list_h, cx))
     }
 
     fn screen_setup(&self, cx: &mut Context<Self>) -> Div {
