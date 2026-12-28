@@ -349,7 +349,7 @@ impl Panel {
     }
 
     /// Height of one Create Widget entry.
-    const CATALOG_ROW: f32 = 72.;
+    const CATALOG_ROW: f32 = 68.;
     /// Gap between Create Widget entries.
     const CATALOG_GAP: f32 = 8.;
 
@@ -360,12 +360,23 @@ impl Panel {
         rows.clamp(1, widgets::CATALOG.len())
     }
 
-    fn catalog(&self, per_page: usize, cx: &mut Context<Self>) -> Div {
+    fn catalog(&self, capacity: usize, cx: &mut Context<Self>) -> Div {
         let total = widgets::CATALOG.len();
-        let per_page = per_page.max(1);
-        let pages = total.div_ceil(per_page);
+        let capacity = capacity.max(1);
+        // Balance the pages: spread the widgets evenly over the pages the
+        // capacity needs, so the last page is not a sparse leftover and every
+        // page fills the list box the same way.
+        let pages = total.div_ceil(capacity);
+        let per_page = total.div_ceil(pages);
         let page = self.cat_page.min(pages.saturating_sub(1));
-        let mut rows = div().flex().flex_col().gap_2();
+        let count = per_page.min(total - page * per_page);
+        // On a full page, spread the leftover pixels between rows so the list
+        // fills its box evenly instead of leaving a gap above the pager.
+        let mut rows = if count == per_page && count > 1 {
+            div().h_full().flex().flex_col().justify_between()
+        } else {
+            div().flex().flex_col().gap_2()
+        };
         for kind in widgets::CATALOG
             .iter()
             .skip(page * per_page)
