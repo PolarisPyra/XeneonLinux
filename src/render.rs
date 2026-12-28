@@ -1088,6 +1088,40 @@ fn paint_rect(x: f32, y: f32, w: f32, h: f32, color: Rgba, win: &mut Window) {
     ));
 }
 
+/// Pixel-aligned vertical strip widths (in physical pixels) for a fader groove
+/// and its layered level fill. Keeping every layer on the same odd/even parity
+/// as the snapped centre coordinate prevents sub-pixel rounding from shifting
+/// brightness or thickness between neighbouring fader columns.
+fn fader_strip_metrics(k: f32, sf: f32) -> (i32, i32, i32, i32, i32) {
+    let inner_px = (5. * k * sf).round().max(2.) as i32;
+    let border_px = (1. * k * sf).round().max(1.) as i32;
+    let groove_px = inner_px + 2 * border_px;
+    let same_parity = |target: f32, max_below: i32| -> i32 {
+        let mut w = target.round() as i32;
+        if (w & 1) != (inner_px & 1) {
+            w = if target >= w as f32 { w + 1 } else { w - 1 };
+        }
+        w.min(max_below - 2).max(0)
+    };
+    let mid_px = same_parity(inner_px as f32 * 0.66, inner_px);
+    let core_px = if mid_px > 0 {
+        same_parity(inner_px as f32 * 0.30, mid_px)
+    } else {
+        0
+    };
+    (groove_px, border_px, inner_px, mid_px, core_px)
+}
+
+/// Snap a centre coordinate so widths matching `parity_px` land on exact
+/// physical pixel boundaries.
+fn snap_center(x: f32, parity_px: i32, sf: f32) -> f32 {
+    if parity_px & 1 == 0 {
+        (x * sf).round() / sf
+    } else {
+        ((x * sf).floor() + 0.5) / sf
+    }
+}
+
 /// Paint one channel fader in the style of Viper Mixer: a column of amber LED
 /// dots on the left, a dark recessed groove with a glossy amber fill, a ribbed
 /// metallic cap, and a split guide line on the right.
@@ -1097,28 +1131,34 @@ fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) 
         return;
     }
     let k = fader_scale(h);
+    let sf = win.scale_factor().max(1.);
     let ox = f32::from(b.origin.x);
     let oy = f32::from(b.origin.y);
-    let cx = ox + f32::from(b.size.width) / 2.;
+    let (groove_px, border_px, inner_px, mid_px, core_px) = fader_strip_metrics(k, sf);
+    let cx = snap_center(ox + f32::from(b.size.width) / 2., inner_px, sf);
 
     let (groove_top_offset, groove_h, cap_h) = fader_geometry(h);
     let groove_top = oy + groove_top_offset;
     let groove_bottom = groove_top + groove_h;
-    let cap_w = FADER_CAP_W * k;
+    let mut cap_px = (FADER_CAP_W * k * sf).round().max(4.) as i32;
+    if (cap_px & 1) != (inner_px & 1) {
+        cap_px += 1;
+    }
+    let cap_w = cap_px as f32 / sf;
     // The cap stays inside the groove, flush with its top at full volume.
     let cap_cy = groove_top + cap_h / 2. + fader_travel(h) * (1. - fraction.clamp(0., 1.));
     let cap_top = cap_cy - cap_h / 2.;
 
     // 1. Guide line right of the groove, broken a little past halfway down.
-    let gx = cx + 25.5 * k;
-    let gw = 2. * k;
+    let gw = (2. * k * sf).round().max(1.) / sf;
+    let gx = ((cx + 25.5 * k - gw / 2.) * sf).round() / sf;
     let gtop = groove_top;
     let gbot = groove_bottom;
     let gap_c = groove_top + 0.548 * groove_h;
     let gap_h = 6. * k;
     let guide = rgba(0x47474bff);
     paint_rect(
-        gx - gw / 2.,
+        gx,
         gtop,
         gw,
         (gap_c - gap_h / 2. - gtop).max(0.),
@@ -1126,7 +1166,7 @@ fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) 
         win,
     );
     paint_rect(
-        gx - gw / 2.,
+        gx,
         gap_c + gap_h / 2.,
         gw,
         (gbot - (gap_c + gap_h / 2.)).max(0.),
@@ -1154,31 +1194,39 @@ fn paint_fader(b: Bounds<Pixels>, fraction: f32, muted: bool, win: &mut Window) 
     disc(led_x, groove_bottom - 2.5 * k, 1.8 * k, rgb(0x0a0a0b), win);
 
     // 3. Recessed groove: light outline ring around a dark interior.
-    let groove_w = 7. * k;
+    let border_w = border_px as f32 / sf;
+    let groove_w = groove_px as f32 / sf;
     let groove = Bounds::new(
         point(px(cx - groove_w / 2.), px(groove_top)),
         size(px(groove_w), px(groove_h)),
     );
     win.paint_quad(fill(groove, rgba(0x47474aff)).corner_radii(px(groove_w / 2.)));
-    let inner_w = groove_w - 2. * k;
+    let inner_w = inner_px as f32 / sf;
     let inner = Bounds::new(
-        point(px(cx - inner_w / 2.), px(groove_top + 1. * k)),
-        size(px(inner_w), px((groove_h - 2. * k).max(0.))),
+        point(px(cx - inner_w / 2.), px(groove_top + border_w)),
+        size(px(inner_w), px((groove_h - 2. * border_w).max(0.))),
     );
     win.paint_quad(fill(inner, rgb(0x141415)).corner_radii(px(inner_w / 2.)));
 
     // 4. Glossy amber level fill from the cap down to the groove's foot.
     let fill_top = cap_cy;
-    let fill_h = groove_bottom - 2. * k - fill_top;
+    let fill_h = groove_bottom - 2. * border_w - fill_top;
     if fill_h > 0.5 {
         let (edge, mid, core) = if muted {
             (0x3c3c40ff, 0x5a5a60ff, 0x8a8a90ff)
         } else {
             (0x8a4a12ff, 0xc2661aff, 0xffc27aff)
         };
-        let layers = [(1.0, edge), (0.66, mid), (0.30, core)];
-        for (w, color) in layers {
-            let lw = inner_w * w;
+        let layers = if mid_px == 0 {
+            [(inner_px, mid), (0, 0), (0, 0)]
+        } else {
+            [(inner_px, edge), (mid_px, mid), (core_px, core)]
+        };
+        for (w_px, color) in layers {
+            if w_px <= 0 {
+                continue;
+            }
+            let lw = w_px as f32 / sf;
             let lb = Bounds::new(
                 point(px(cx - lw / 2.), px(fill_top)),
                 size(px(lw), px(fill_h)),
@@ -2501,7 +2549,32 @@ pub fn screen(layout: &Layout, page: usize, c: &Ctx) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::{MARQUEE_PAUSE_SECS, fader_percent, marquee_offset};
+    use super::{
+        MARQUEE_PAUSE_SECS, fader_percent, fader_strip_metrics, marquee_offset, snap_center,
+    };
+
+    #[test]
+    fn fader_strip_layers_stay_pixel_aligned() {
+        for (k, sf) in [(0.45, 1.0), (0.6, 1.0), (1.0, 1.0), (0.45, 2.0), (1.0, 2.0)] {
+            let (groove, border, inner, mid, core) = fader_strip_metrics(k, sf);
+            assert_eq!(groove, inner + 2 * border);
+            assert_eq!(groove & 1, inner & 1);
+            if mid > 0 {
+                assert_eq!(mid & 1, inner & 1);
+                assert!(mid < inner);
+            }
+            if core > 0 {
+                assert_eq!(core & 1, inner & 1);
+                assert!(core < mid);
+            }
+            // Any fractional column centre snaps so left/right edges land on integer pixels.
+            for raw_x in [100.0, 100.25, 100.5, 100.75] {
+                let cx = snap_center(raw_x, inner, sf);
+                let left_px = (cx - (groove as f32 / sf) / 2.) * sf;
+                assert!((left_px - left_px.round()).abs() < 1e-4);
+            }
+        }
+    }
 
     #[test]
     fn fader_maps_pointer_height_to_percent() {

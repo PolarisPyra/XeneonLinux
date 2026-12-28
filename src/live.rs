@@ -549,6 +549,20 @@ impl Live {
             h.push(x.unwrap_or(0.));
         }
     }
+    pub fn merge_media(&mut self, src: Live) {
+        self.media = src.media;
+        self.music = src.music;
+    }
+    pub fn merge_audio(&mut self, src: Live) {
+        self.volume = src.volume;
+        self.muted = src.muted;
+        self.apps = src.apps;
+    }
+    pub fn merge_sensors(&mut self, src: Live) {
+        self.sensors = src.sensors;
+        self.history = src.history;
+        self.prev = src.prev;
+    }
     pub fn sample_media(&mut self) {
         static MPRIS: OnceLock<Mutex<Option<Mpris>>> = OnceLock::new();
         let mpris = MPRIS.get_or_init(|| Mutex::new(None));

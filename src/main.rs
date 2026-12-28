@@ -153,7 +153,7 @@ fn run(a: Action) -> Response {
 
 /// How long a tapped control keeps its optimistic value before the sampler's
 /// reading wins again. Long enough for the player or mixer to apply it.
-const MEDIA_HOLD: Duration = Duration::from_millis(600);
+const MEDIA_HOLD: Duration = Duration::from_millis(800);
 const AUDIO_HOLD: Duration = Duration::from_millis(500);
 /// How long a newly seen audio stream must stay around before it gets a fader,
 /// so short-lived sounds (a notification ding, a browser blip) never flash a
@@ -199,40 +199,48 @@ pub(crate) struct Shared {
 }
 pub(crate) type State = Arc<Mutex<Shared>>;
 
-/// Read the current snapshot, apply a change, and publish it if it differs.
-/// The sampling itself runs outside the lock so the UI never waits on it.
-fn publish(state: &State, change: impl FnOnce(&mut Live)) {
+/// Sample into a cloned snapshot outside the lock, then merge only the sampled
+/// fields into the latest `Shared` state inside the lock so sibling sampler
+/// threads and active optimistic holds never clobber one another.
+fn publish_merged(
+    state: &State,
+    sample: impl FnOnce(&mut Live),
+    merge: impl FnOnce(&mut Shared, &mut Live, Live),
+) {
     let snapshot = match state.lock() {
         Ok(s) => s.live.clone(),
         Err(_) => return,
     };
-    let mut live = (*snapshot).clone();
-    change(&mut live);
-    if let Ok(mut s) = state.lock()
-        && live != *s.live
-    {
-        s.live = Arc::new(live);
-        s.version = s.version.wrapping_add(1);
+    let mut sampled = (*snapshot).clone();
+    sample(&mut sampled);
+    if let Ok(mut s) = state.lock() {
+        let mut live = (*s.live).clone();
+        merge(&mut s, &mut live, sampled);
+        if live != *s.live {
+            s.live = Arc::new(live);
+            s.version = s.version.wrapping_add(1);
+        }
+    }
+}
+
+fn commit_media(s: &mut Shared, live: &mut Live, sampled: Live) {
+    live.merge_media(sampled);
+    if let Some((until, player, expected)) = &s.media_hold {
+        if Instant::now() < *until {
+            if live.media.player == *player {
+                live.media.playing = *expected;
+            }
+            if live.music.player == *player {
+                live.music.playing = *expected;
+            }
+        } else {
+            s.media_hold = None;
+        }
     }
 }
 
 fn sample_media_now(state: &State) {
-    let hold = state
-        .lock()
-        .ok()
-        .and_then(|s| s.media_hold.clone())
-        .filter(|(until, _, _)| Instant::now() < *until);
-    publish(state, |live| {
-        live.sample_media();
-        if let Some((_, player, expected)) = hold {
-            if live.media.player == player {
-                live.media.playing = expected;
-            }
-            if live.music.player == player {
-                live.music.playing = expected;
-            }
-        }
-    });
+    publish_merged(state, |live| live.sample_media(), commit_media);
 }
 
 /// Drop audio streams that have not been around for `STREAM_SETTLE` yet.
@@ -251,16 +259,10 @@ fn settle_streams(
     });
 }
 
-fn sample_audio_now(state: &State, seen: &mut HashMap<u32, Instant>) {
-    let hold = state
-        .lock()
-        .ok()
-        .and_then(|s| s.audio_hold.clone())
-        .filter(|hold| Instant::now() < hold.until);
-    publish(state, |live| {
-        live.sample_audio();
-        settle_streams(&mut live.apps, seen, Instant::now());
-        if let Some(hold) = hold {
+fn commit_audio(s: &mut Shared, live: &mut Live, sampled: Live) {
+    live.merge_audio(sampled);
+    if let Some(hold) = &s.audio_hold {
+        if Instant::now() < hold.until {
             if let Some(volume) = hold.volume {
                 live.volume = volume;
             }
@@ -273,12 +275,29 @@ fn sample_audio_now(state: &State, seen: &mut HashMap<u32, Instant>) {
                     a.muted = *muted;
                 }
             }
+        } else {
+            s.audio_hold = None;
         }
-    });
+    }
+}
+
+fn sample_audio_now(state: &State, seen: &mut HashMap<u32, Instant>) {
+    publish_merged(
+        state,
+        |live| {
+            live.sample_audio();
+            settle_streams(&mut live.apps, seen, Instant::now());
+        },
+        commit_audio,
+    );
 }
 
 fn sample_sensors_now(state: &State) {
-    publish(state, |live| live.sample_sensors());
+    publish_merged(
+        state,
+        |live| live.sample_sensors(),
+        |_, live, sampled| live.merge_sensors(sampled),
+    );
     let locked = output(
         "loginctl",
         &["show-session", "self", "-p", "LockedHint", "--value"],
@@ -1854,7 +1873,10 @@ fn open_control_window(cx: &mut App, panel: Entity<Panel>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, HashMap, Instant, STREAM_SETTLE, settle_streams};
+    use super::{
+        Arc, Duration, HashMap, Instant, Live, Mutex, Shared, State, commit_audio, commit_media,
+        publish_merged, settle_streams, toggle_play_optimistic,
+    };
     use crate::live::AppVolume;
 
     fn app(index: u32, name: &str) -> AppVolume {
@@ -1908,5 +1930,71 @@ mod tests {
         );
         // A stream that closes takes its fader with it at once.
         assert_eq!(tick(&["Browser"], &mut seen, ms(2600)), ["Browser"]);
+    }
+
+    #[test]
+    fn optimistic_play_toggle_survives_in_flight_polls() {
+        let player = "org.mpris.MediaPlayer2.spotify";
+        let mut initial = Live::default();
+        initial.media.player = player.into();
+        initial.media.playing = true;
+        initial.music.player = player.into();
+        initial.music.playing = true;
+        let state: State = Arc::new(Mutex::new(Shared {
+            live: Arc::new(initial),
+            ..Shared::default()
+        }));
+
+        // An in-flight audio poll starts before the tap, sees `playing = true`,
+        // and commits after `toggle_play_optimistic` flips to `false`.
+        publish_merged(
+            &state,
+            |sampled| {
+                toggle_play_optimistic(&state, player);
+                sampled.volume = 72;
+            },
+            commit_audio,
+        );
+        {
+            let s = state.lock().unwrap();
+            assert!(!s.live.music.playing);
+            assert!(!s.live.media.playing);
+            assert_eq!(s.live.volume, 72);
+        }
+
+        // An in-flight media poll that started before the tap (still reporting
+        // `playing = true`) must respect the hold evaluated at commit time.
+        let mut stale_media = Live::default();
+        stale_media.media.player = player.into();
+        stale_media.media.playing = true;
+        stale_media.music.player = player.into();
+        stale_media.music.playing = true;
+        publish_merged(
+            &state,
+            |sampled| {
+                *sampled = stale_media;
+            },
+            commit_media,
+        );
+        {
+            let s = state.lock().unwrap();
+            assert!(!s.live.music.playing);
+            assert!(!s.live.media.playing);
+        }
+
+        // An in-flight sensors poll cannot roll back media or audio state either.
+        publish_merged(
+            &state,
+            |sampled| {
+                sampled.music.playing = true;
+                sampled.volume = 10;
+                sampled.sensors[0] = Some(42.0);
+            },
+            |_, live, sampled| live.merge_sensors(sampled),
+        );
+        let s = state.lock().unwrap();
+        assert!(!s.live.music.playing);
+        assert_eq!(s.live.volume, 72);
+        assert_eq!(s.live.sensors[0], Some(42.0));
     }
 }
