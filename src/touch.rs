@@ -15,11 +15,40 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::Duration,
 };
+
+/// Set while an element has claimed the current touch as a drag (the mixer
+/// faders do). A claimed touch is forwarded from the first pixel and never
+/// turns into a tap or a fling.
+static DRAG_CLAIMED: AtomicBool = AtomicBool::new(false);
+/// Set while a finger is down on the panel.
+static TOUCH_DOWN: AtomicBool = AtomicBool::new(false);
+
+/// Claim the active touch as a drag so it arrives as absolute positions
+/// instead of a tap or a scroll gesture with fling momentum.
+pub fn claim_drag() {
+    DRAG_CLAIMED.store(true, Ordering::Relaxed);
+}
+
+/// Drop the claim (the drag ended, or the touch was cancelled).
+pub fn release_drag() {
+    DRAG_CLAIMED.store(false, Ordering::Relaxed);
+}
+
+fn drag_claimed() -> bool {
+    DRAG_CLAIMED.load(Ordering::Relaxed)
+}
+
+/// Whether a finger is currently touching the panel. GPUI keeps synthesizing
+/// scroll events (fling momentum) after the finger lifts; this tells those
+/// apart from a live drag.
+pub fn touch_down() -> bool {
+    TOUCH_DOWN.load(Ordering::Relaxed)
+}
 
 const EV_SYN: u16 = 0;
 const EV_ABS: u16 = 3;
@@ -567,6 +596,8 @@ impl GestureFilter {
         let y = ny * height;
         match event.phase {
             Phase::Started => {
+                TOUCH_DOWN.store(true, Ordering::Relaxed);
+                release_drag();
                 self.touches.insert(
                     event.id,
                     TouchState {
@@ -593,7 +624,13 @@ impl GestureFilter {
                     };
                 };
                 state.last = (x, y);
-                if !state.moving && (x - state.start.0).hypot(y - state.start.1) <= TAP_DEADBAND {
+                // A claimed drag follows the finger from the first pixel; an
+                // unclaimed touch keeps the deadband so imprecise taps still
+                // register as taps.
+                if !drag_claimed()
+                    && !state.moving
+                    && (x - state.start.0).hypot(y - state.start.1) <= TAP_DEADBAND
+                {
                     return Input {
                         event: None,
                         swipe: None,
@@ -614,6 +651,8 @@ impl GestureFilter {
                 }
             }
             Phase::Ended => {
+                TOUCH_DOWN.store(false, Ordering::Relaxed);
+                release_drag();
                 let Some(mut state) = self.touches.remove(&event.id) else {
                     return Input {
                         event: None,
@@ -647,6 +686,8 @@ impl GestureFilter {
                 }
             }
             Phase::Cancelled => {
+                TOUCH_DOWN.store(false, Ordering::Relaxed);
+                release_drag();
                 let Some(state) = self.touches.remove(&event.id) else {
                     return Input {
                         event: None,

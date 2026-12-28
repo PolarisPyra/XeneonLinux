@@ -1424,6 +1424,7 @@ fn fader_lane(w: &Widget, c: &Ctx, ch: &Channel, n: usize, fraction: f32) -> Any
     let dragging_up = dragging;
     let state_scroll = c.state.clone();
     let bounds_scroll = bounds.clone();
+    let state_touch = c.state.clone();
     div()
         .id(SharedString::from(format!("vfader-{}-{n}", w.id)))
         .relative()
@@ -1452,6 +1453,27 @@ fn fader_lane(w: &Widget, c: &Ctx, ch: &Channel, n: usize, fraction: f32) -> Any
                             dragging_up.set(false);
                         }
                     });
+                    // Touch: claim the contact as a drag and follow the finger's
+                    // absolute position. GPUI would otherwise turn it into a
+                    // flingable scroll gesture, whose momentum keeps moving the
+                    // fader after the finger lifts.
+                    win.on_mouse_event(move |e: &TouchDragEvent, phase, win, _cx| {
+                        if phase != DispatchPhase::Bubble || !b.contains(&e.start_position) {
+                            return;
+                        }
+                        let Some(state) = &state_touch else { return };
+                        match e.phase {
+                            TouchPhase::Started => {
+                                win.prevent_default();
+                                crate::touch::claim_drag();
+                                fader_apply(b, e.position.y, state, app, win);
+                            }
+                            TouchPhase::Moved | TouchPhase::Ended => {
+                                fader_apply(b, e.position.y, state, app, win);
+                            }
+                            TouchPhase::Cancelled => {}
+                        }
+                    });
                 },
             )
             .size_full(),
@@ -1462,9 +1484,13 @@ fn fader_lane(w: &Widget, c: &Ctx, ch: &Channel, n: usize, fraction: f32) -> Any
                 fader_apply(bounds_down.get(), e.position.y, state, app, win);
             }
         })
-        // Vertical touch drags arrive as pans (scroll deltas); wheel input too.
-        // Slide the fader by that distance so dragging a fader works by touch.
+        // Wheel input, and a fallback for touch pans that were not claimed as
+        // a drag above. Fling momentum after the finger lifts is ignored so the
+        // fader stays where it was released.
         .on_scroll(move |e: &ScrollEvent, window, _cx| {
+            if e.source == ScrollSource::Touch && !crate::touch::touch_down() {
+                return;
+            }
             if let Some(state) = &state_scroll {
                 fader_scroll(
                     state,

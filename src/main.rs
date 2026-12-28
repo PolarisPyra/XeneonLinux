@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use slider::{Job, Reply};
 use std::{
     cell::Cell,
+    collections::HashMap,
     fs,
     io::Write,
     path::PathBuf,
@@ -154,6 +155,33 @@ fn run(a: Action) -> Response {
 /// reading wins again. Long enough for the player or mixer to apply it.
 const MEDIA_HOLD: Duration = Duration::from_millis(600);
 const AUDIO_HOLD: Duration = Duration::from_millis(500);
+/// How long a newly seen audio stream must stay around before it gets a fader,
+/// so short-lived sounds (a notification ding, a browser blip) never flash a
+/// channel in the mixer.
+const STREAM_SETTLE: Duration = Duration::from_millis(700);
+
+/// Optimistic volume state while a command is on its way to the mixer. Only
+/// the channels being changed are pinned; the rest of the list keeps coming
+/// from the mixer, so apps that close disappear at once instead of being
+/// replayed from a stale snapshot.
+#[derive(Clone)]
+struct AudioHold {
+    until: Instant,
+    /// Master output volume and mute, when the output fader is being moved.
+    volume: Option<u32>,
+    muted: Option<bool>,
+    /// Per-stream overrides: (sink-input index, volume, muted).
+    apps: Vec<(u32, u32, bool)>,
+}
+
+impl AudioHold {
+    fn set_app(&mut self, index: u32, volume: u32, muted: bool) {
+        match self.apps.iter_mut().find(|(i, ..)| *i == index) {
+            Some(entry) => *entry = (index, volume, muted),
+            None => self.apps.push((index, volume, muted)),
+        }
+    }
+}
 
 /// Data shared between the sampler threads and the UI.
 #[derive(Default)]
@@ -166,7 +194,7 @@ pub(crate) struct Shared {
     /// Optimistic play state while a PlayPause command is on its way.
     pub(crate) media_hold: Option<(Instant, bool)>,
     /// Optimistic volume state while a volume command is on its way.
-    audio_hold: Option<(Instant, u32, bool, Vec<live::AppVolume>)>,
+    audio_hold: Option<AudioHold>,
 }
 pub(crate) type State = Arc<Mutex<Shared>>;
 
@@ -202,19 +230,44 @@ fn sample_media_now(state: &State) {
     });
 }
 
-fn sample_audio_now(state: &State) {
+/// Drop audio streams that have not been around for `STREAM_SETTLE` yet.
+/// Transient sounds (a notification ding, a page blip) open and close a
+/// sink-input in a few hundred milliseconds; without this the mixer flashes a
+/// fader for something that was never an application.
+fn settle_streams(
+    apps: &mut Vec<live::AppVolume>,
+    seen: &mut HashMap<u32, Instant>,
+    now: Instant,
+) {
+    seen.retain(|index, _| apps.iter().any(|a| a.index == *index));
+    apps.retain(|a| {
+        let first = *seen.entry(a.index).or_insert(now);
+        now.saturating_duration_since(first) >= STREAM_SETTLE
+    });
+}
+
+fn sample_audio_now(state: &State, seen: &mut HashMap<u32, Instant>) {
     let hold = state
         .lock()
         .ok()
         .and_then(|s| s.audio_hold.clone())
-        .filter(|(until, ..)| Instant::now() < *until)
-        .map(|(_, volume, muted, apps)| (volume, muted, apps));
+        .filter(|hold| Instant::now() < hold.until);
     publish(state, |live| {
         live.sample_audio();
-        if let Some((volume, muted, apps)) = hold {
-            live.volume = volume;
-            live.muted = muted;
-            live.apps = apps;
+        settle_streams(&mut live.apps, seen, Instant::now());
+        if let Some(hold) = hold {
+            if let Some(volume) = hold.volume {
+                live.volume = volume;
+            }
+            if let Some(muted) = hold.muted {
+                live.muted = muted;
+            }
+            for (index, volume, muted) in &hold.apps {
+                if let Some(a) = live.apps.iter_mut().find(|a| a.index == *index) {
+                    a.volume = *volume;
+                    a.muted = *muted;
+                }
+            }
         }
     });
 }
@@ -252,8 +305,9 @@ fn sampler(state: State) {
     });
     let audio_state = state.clone();
     thread::spawn(move || {
+        let mut seen: HashMap<u32, Instant> = HashMap::new();
         loop {
-            sample_audio_now(&audio_state);
+            sample_audio_now(&audio_state, &mut seen);
             match audio_rx.recv_timeout(Duration::from_millis(400)) {
                 Ok(()) => thread::sleep(Duration::from_millis(40)),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -286,24 +340,29 @@ pub(crate) fn set_volume_optimistic(state: &State, app: Option<u32>, percent: u3
     let percent = percent.min(100);
     if let Ok(mut s) = state.lock() {
         let mut live = (*s.live).clone();
+        let until = Instant::now() + AUDIO_HOLD;
+        let hold = s.audio_hold.get_or_insert_with(|| AudioHold {
+            until,
+            volume: None,
+            muted: None,
+            apps: Vec::new(),
+        });
+        hold.until = until;
         match app {
             None => {
                 live.volume = percent;
                 live.muted = false;
+                hold.volume = Some(percent);
+                hold.muted = Some(false);
             }
             Some(index) => {
                 if let Some(a) = live.apps.iter_mut().find(|a| a.index == index) {
                     a.volume = percent;
                     a.muted = false;
                 }
+                hold.set_app(index, percent, false);
             }
         }
-        s.audio_hold = Some((
-            Instant::now() + AUDIO_HOLD,
-            live.volume,
-            live.muted,
-            live.apps.clone(),
-        ));
         s.live = Arc::new(live);
         s.version = s.version.wrapping_add(1);
     }
@@ -313,20 +372,30 @@ pub(crate) fn set_volume_optimistic(state: &State, app: Option<u32>, percent: u3
 pub(crate) fn toggle_mute_optimistic(state: &State, app: Option<u32>) {
     if let Ok(mut s) = state.lock() {
         let mut live = (*s.live).clone();
+        let until = Instant::now() + AUDIO_HOLD;
+        let hold = s.audio_hold.get_or_insert_with(|| AudioHold {
+            until,
+            volume: None,
+            muted: None,
+            apps: Vec::new(),
+        });
+        hold.until = until;
         match app {
-            None => live.muted = !live.muted,
+            None => {
+                live.muted = !live.muted;
+                hold.muted = Some(live.muted);
+            }
             Some(index) => {
+                let mut muted = false;
+                let mut volume = 0;
                 if let Some(a) = live.apps.iter_mut().find(|a| a.index == index) {
                     a.muted = !a.muted;
+                    muted = a.muted;
+                    volume = a.volume;
                 }
+                hold.set_app(index, volume, muted);
             }
         }
-        s.audio_hold = Some((
-            Instant::now() + AUDIO_HOLD,
-            live.volume,
-            live.muted,
-            live.apps.clone(),
-        ));
         s.live = Arc::new(live);
         s.version = s.version.wrapping_add(1);
     }
@@ -1233,37 +1302,51 @@ async fn pump_touch(
 ) {
     let mut filter = touch::GestureFilter::default();
     while let Ok(event) = rx.recv().await {
+        // Take everything that queued up while the last frame was drawing and
+        // dispatch it in one go: a finger moving at the panel's report rate
+        // then costs one redraw per frame instead of one per sample, and the
+        // fader never trails behind the finger.
+        let mut batch = vec![event];
+        while batch.len() < 32
+            && let Ok(next) = rx.try_recv()
+        {
+            batch.push(next);
+        }
         let rot = touch::Rotation::from_code(rotation.load(Ordering::Relaxed));
-        let mut swipe = None;
+        let mut swipes = Vec::new();
         let result = cx.update(|window, cx| {
             let size = window.viewport_size();
-            let input = filter.feed(event, rot, f32::from(size.width), f32::from(size.height));
-            swipe = input.swipe;
-            if let Some(mapped) = input.event {
-                let phase = match mapped.phase {
-                    touch::Phase::Started => TouchPhase::Started,
-                    touch::Phase::Moved => TouchPhase::Moved,
-                    touch::Phase::Ended => TouchPhase::Ended,
-                    touch::Phase::Cancelled => TouchPhase::Cancelled,
-                };
-                let event = PlatformInput::Touch(TouchEvent {
-                    id: TouchId(mapped.id),
-                    phase,
-                    position: point(px(mapped.x), px(mapped.y)),
-                    predicted_position: None,
-                    force: None,
-                });
-                window.dispatch_event(event, cx);
+            for event in batch {
+                let input = filter.feed(event, rot, f32::from(size.width), f32::from(size.height));
+                if let Some(swipe) = input.swipe {
+                    swipes.push(swipe);
+                }
+                if let Some(mapped) = input.event {
+                    let phase = match mapped.phase {
+                        touch::Phase::Started => TouchPhase::Started,
+                        touch::Phase::Moved => TouchPhase::Moved,
+                        touch::Phase::Ended => TouchPhase::Ended,
+                        touch::Phase::Cancelled => TouchPhase::Cancelled,
+                    };
+                    let event = PlatformInput::Touch(TouchEvent {
+                        id: TouchId(mapped.id),
+                        phase,
+                        position: point(px(mapped.x), px(mapped.y)),
+                        predicted_position: None,
+                        force: None,
+                    });
+                    window.dispatch_event(event, cx);
+                }
             }
         });
         if result.is_err() {
             break;
         }
-        if let Some(swipe) = swipe
-            && shift_page(&layout, swipe)
-        {
-            this.update(cx, |_, cx| cx.notify()).ok();
-            cx.update(|window, _| window.refresh()).ok();
+        for swipe in swipes {
+            if shift_page(&layout, swipe) {
+                this.update(cx, |_, cx| cx.notify()).ok();
+                cx.update(|window, _| window.refresh()).ok();
+            }
         }
     }
 }
@@ -1746,4 +1829,64 @@ fn open_control_window(cx: &mut App, panel: Entity<Panel>) {
     )
     .detach_and_log_err(cx);
     cx.activate(true);
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, HashMap, Instant, STREAM_SETTLE, settle_streams};
+    use crate::live::AppVolume;
+
+    fn app(index: u32, name: &str) -> AppVolume {
+        AppVolume {
+            index,
+            name: name.into(),
+            icon: String::new(),
+            volume: 50,
+            muted: false,
+        }
+    }
+
+    /// One sampler tick: the mixer reports `live` streams, and the settle
+    /// filter decides which of them are shown as faders.
+    fn tick(
+        live: &[&str],
+        seen: &mut HashMap<u32, Instant>,
+        now: Instant,
+    ) -> Vec<String> {
+        let mut apps: Vec<AppVolume> = live
+            .iter()
+            .enumerate()
+            .map(|(i, name)| app(10 + i as u32, name))
+            .collect();
+        settle_streams(&mut apps, seen, now);
+        apps.into_iter().map(|a| a.name).collect()
+    }
+
+    #[test]
+    fn transient_streams_never_reach_the_mixer() {
+        let mut seen = HashMap::new();
+        let start = Instant::now();
+        let ms = |n: u64| start + Duration::from_millis(n);
+
+        // A blip that opens and closes before the settle window is never shown,
+        // and nothing is remembered about it afterwards.
+        assert!(tick(&["Blip"], &mut seen, ms(0)).is_empty());
+        assert!(tick(&[], &mut seen, ms(400)).is_empty());
+        assert!(seen.is_empty());
+
+        // An app that stays gets its fader once the window passes.
+        assert!(tick(&["Music"], &mut seen, ms(500)).is_empty());
+        assert!(tick(&["Music"], &mut seen, ms(900)).is_empty());
+        assert_eq!(tick(&["Music"], &mut seen, ms(1300)), ["Music"]);
+
+        // Once settled it stays, and a new stream is timed on its own.
+        assert_eq!(tick(&["Music", "Browser"], &mut seen, ms(1400)), ["Music"]);
+        assert_eq!(
+            tick(&["Music", "Browser"], &mut seen, ms(2200)),
+            ["Music", "Browser"]
+        );
+        // A stream that closes takes its fader with it at once.
+        assert_eq!(tick(&["Browser"], &mut seen, ms(2600)), ["Browser"]);
+    }
 }

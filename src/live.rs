@@ -378,17 +378,26 @@ impl Live {
             .unwrap_or(0.);
     }
     pub fn sample_audio(&mut self) {
+        // A failed or timed-out poll must not blank the mixer: when `wpctl` or
+        // `pactl` returns nothing, keep the values that are already on screen
+        // and try again on the next tick.
         let master = output("wpctl", &["get-volume", "@DEFAULT_AUDIO_SINK@"]);
-        self.muted = master.contains("MUTED");
-        self.volume = master
+        if let Some(v) = master
             .split_whitespace()
             .nth(1)
             .and_then(|v| v.parse::<f32>().ok())
-            .map(|v| (v * 100.).round() as u32)
-            .unwrap_or(0);
+        {
+            self.volume = (v * 100.).round() as u32;
+            self.muted = master.contains("MUTED");
+        }
         let raw = output("pactl", &["-f", "json", "list", "sink-inputs"]);
-        let list: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap_or_default();
-        self.apps = list
+        if raw.is_empty() {
+            return;
+        }
+        let Ok(list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) else {
+            return;
+        };
+        let mut apps: Vec<AppVolume> = list
             .iter()
             .filter_map(|i| {
                 let props = &i["properties"];
@@ -414,7 +423,11 @@ impl Live {
                 })
             })
             .collect();
-        self.apps.dedup_by(|a, b| a.name == b.name);
+        // One fader per app, keeping its first stream, wherever the duplicates
+        // sit in the list.
+        let mut named = std::collections::HashSet::new();
+        apps.retain(|a| named.insert(a.name.clone()));
+        self.apps = apps;
     }
 }
 pub fn media(player: String, method: &'static str) {
