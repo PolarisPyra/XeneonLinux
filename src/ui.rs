@@ -348,16 +348,16 @@ impl Panel {
             )
     }
 
-    /// Row pitch of one Create Widget entry (tile + padding + list gap), and
-    /// the height of everything around the rows in the side panel: window
-    /// chrome, card padding, the heading, description and pager row.
-    fn catalog_per_page(viewport_height: f32) -> usize {
-        const ROW: f32 = 62.;
-        // Window chrome (topbar, footer, body padding), card padding and the
-        // heading/description/pager above and below the rows.
-        const CHROME: f32 = 300.;
-        let rows = ((viewport_height - CHROME) / ROW).floor() as usize;
-        rows.clamp(3, widgets::CATALOG.len())
+    /// Height of one Create Widget entry.
+    const CATALOG_ROW: f32 = 72.;
+    /// Gap between Create Widget entries.
+    const CATALOG_GAP: f32 = 8.;
+
+    /// Entries that fit in a measured list height.
+    fn catalog_per_page(list_h: f32) -> usize {
+        let pitch = Self::CATALOG_ROW + Self::CATALOG_GAP;
+        let rows = ((list_h + Self::CATALOG_GAP) / pitch).floor() as usize;
+        rows.clamp(1, widgets::CATALOG.len())
     }
 
     fn catalog(&self, per_page: usize, cx: &mut Context<Self>) -> Div {
@@ -365,22 +365,22 @@ impl Panel {
         let per_page = per_page.max(1);
         let pages = total.div_ceil(per_page);
         let page = self.cat_page.min(pages.saturating_sub(1));
-        let mut list = colx().gap_2().child(heading("Create Widget")).child(label(
-            "Choose a widget type, then place it on the Edge screen.",
-        ));
+        let mut rows = div().flex().flex_col().gap_2();
         for kind in widgets::CATALOG
             .iter()
             .skip(page * per_page)
             .take(per_page)
             .copied()
         {
-            list = list.child(
+            rows = rows.child(
                 div()
                     .id(format!("cat-{}", kind as usize))
+                    .h(px(Self::CATALOG_ROW))
+                    .w_full()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .p_2()
+                    .px_2()
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(HI)))
@@ -394,9 +394,16 @@ impl Panel {
                                 div()
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate()
                                     .child(kind.name()),
                             )
-                            .child(div().text_xs().text_color(rgb(MUTED)).child(kind.info())),
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .truncate()
+                                    .child(kind.info()),
+                            ),
                     )
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.select(None);
@@ -405,9 +412,42 @@ impl Panel {
                     })),
             );
         }
+        // The rows live in a fixed-height box: it takes whatever space the card
+        // has left, clips anything extra, and reports its height so the next
+        // frame shows exactly as many rows as fit.
+        let cat_h = self.cat_h.clone();
+        let list = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            // Measuring canvas first so it sits behind the rows and never
+            // intercepts their clicks.
+            .child(
+                canvas(
+                    move |b, _, _| cat_h.set(f32::from(b.size.height)),
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
+            .child(rows);
+        let mut body = colx()
+            .gap_2()
+            .h_full()
+            .min_h_0()
+            .child(heading("Create Widget"))
+            .child(label(
+                "Choose a widget type, then place it on the Edge screen.",
+            ))
+            .child(list);
         if pages > 1 {
-            list = list.child(
+            body = body.child(
                 row()
+                    .flex_none()
                     .justify_between()
                     .child(btn("cat-prev", "‹ Prev", false, cx, move |s, _| {
                         s.cat_page = s.cat_page.saturating_sub(1);
@@ -425,7 +465,7 @@ impl Panel {
                     })),
             );
         }
-        card().child(list)
+        card().h_full().min_h_0().child(body)
     }
 
     fn settings(&self, id: u64, kind: Kind, cx: &mut Context<Self>) -> Div {
@@ -791,7 +831,8 @@ impl Panel {
         card().child(body)
     }
 
-    fn side(&self, per_page: usize, cx: &mut Context<Self>) -> Div {
+    fn side(&self, per_page: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let catalog = self.adding.is_none() && self.sel.is_none();
         let inner = if let Some(kind) = self.adding {
             self.adding_panel(kind, cx)
         } else if let Some(id) = self.sel {
@@ -799,13 +840,20 @@ impl Panel {
         } else {
             self.catalog(per_page, cx)
         };
-        div().flex_none().w(px(400.)).child(inner)
+        div()
+            .id("side")
+            .flex_none()
+            .w(px(400.))
+            .h_full()
+            .min_h_0()
+            .when(!catalog, |d| d.overflow_y_scroll())
+            .child(inner)
     }
 
     fn widgets(&self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let l = &self.layout;
         let vw = f32::from(w.viewport_size().width);
-        let pw = (vw - 220. - 400. - 120.).clamp(360., 1200.);
+        let pw = (vw - 220. - 400. - 120.).clamp(240., 1200.);
         let scale = pw / render::EDGE.0;
         let ph = render::EDGE.1 * scale;
         let page = self.wpage.min(l.pages.len().saturating_sub(1));
@@ -1022,11 +1070,27 @@ impl Panel {
                 }))
         });
 
-        let per_page = Self::catalog_per_page(f32::from(w.viewport_size().height));
-        row()
-            .items_start()
+        // The Create Widget list sizes itself from its measured height on the
+        // following frame; until then estimate from the window height.
+        let measured = self.cat_h.get();
+        let est = (f32::from(w.viewport_size().height) - 232.).max(Self::CATALOG_ROW);
+        let per_page = Self::catalog_per_page(if measured > 0. { measured } else { est });
+        div()
+            .flex()
             .gap_5()
-            .child(div().flex_1().min_w_0().child(left))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(
+                div()
+                    .id("widgets-left")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(left),
+            )
             .child(self.side(per_page, cx))
     }
 
@@ -1336,6 +1400,14 @@ impl Render for Panel {
             3 => self.picture(cx),
             _ => self.profiles(cx),
         };
+        // Widgets manages its own scrolling columns so the Create Widget list
+        // always fits the window; other tabs scroll as one page.
+        let body = div().id("body").flex_1().min_h_0().p_5();
+        let body = if self.tab == 0 {
+            body.flex().flex_col().child(content)
+        } else {
+            body.overflow_y_scroll().child(content)
+        };
         div()
             .id("root")
             .flex()
@@ -1351,15 +1423,7 @@ impl Render for Panel {
                     .flex_1()
                     .min_w_0()
                     .child(self.topbar(cx))
-                    .child(
-                        div()
-                            .id("body")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .p_5()
-                            .child(content),
-                    )
+                    .child(body)
                     .child(
                         row()
                             .flex_none()
