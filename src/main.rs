@@ -191,8 +191,9 @@ pub(crate) struct Shared {
     /// Bumped whenever `live` or `locked` changes, so the UI only redraws when
     /// there is something new to show.
     version: u64,
-    /// Optimistic play state while a PlayPause command is on its way.
-    pub(crate) media_hold: Option<(Instant, bool)>,
+    /// Optimistic play state while a PlayPause command is on its way:
+    /// (expiry, MPRIS bus name, expected playing flag).
+    pub(crate) media_hold: Option<(Instant, String, bool)>,
     /// Optimistic volume state while a volume command is on its way.
     audio_hold: Option<AudioHold>,
 }
@@ -219,13 +220,17 @@ fn sample_media_now(state: &State) {
     let hold = state
         .lock()
         .ok()
-        .and_then(|s| s.media_hold)
-        .filter(|(until, _)| Instant::now() < *until)
-        .map(|(_, expected)| expected);
+        .and_then(|s| s.media_hold.clone())
+        .filter(|(until, _, _)| Instant::now() < *until);
     publish(state, |live| {
         live.sample_media();
-        if let Some(expected) = hold {
-            live.playing = expected;
+        if let Some((_, player, expected)) = hold {
+            if live.media.player == player {
+                live.media.playing = expected;
+            }
+            if live.music.player == player {
+                live.music.playing = expected;
+            }
         }
     });
 }
@@ -324,14 +329,29 @@ fn sampler(state: State) {
 }
 
 /// Flip the play/pause icon right away while the command reaches the player.
-pub(crate) fn toggle_play_optimistic(state: &State) {
+pub(crate) fn toggle_play_optimistic(state: &State, player: &str) {
+    if player.is_empty() {
+        return;
+    }
     if let Ok(mut s) = state.lock() {
         let mut live = (*s.live).clone();
-        let expected = !live.playing;
-        live.playing = expected;
+        let current = if live.music.player == player {
+            live.music.playing
+        } else if live.media.player == player {
+            live.media.playing
+        } else {
+            return;
+        };
+        let expected = !current;
+        if live.media.player == player {
+            live.media.playing = expected;
+        }
+        if live.music.player == player {
+            live.music.playing = expected;
+        }
         s.live = Arc::new(live);
         s.version = s.version.wrapping_add(1);
-        s.media_hold = Some((Instant::now() + MEDIA_HOLD, expected));
+        s.media_hold = Some((Instant::now() + MEDIA_HOLD, player.to_string(), expected));
     }
 }
 

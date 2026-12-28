@@ -1,6 +1,6 @@
 use crate::widgets::SENSORS;
 use std::{
-    collections::hash_map::DefaultHasher,
+    collections::{HashMap, hash_map::DefaultHasher},
     fs,
     hash::{Hash, Hasher},
     path::PathBuf,
@@ -59,10 +59,7 @@ pub struct AppVolume {
     pub muted: bool,
 }
 #[derive(Default, Clone, PartialEq)]
-pub struct Live {
-    /// Values for each entry of `widgets::SENSORS`.
-    pub sensors: [Option<f32>; SENSORS.len()],
-    pub history: [Vec<f32>; SENSORS.len()],
+pub struct Media {
     pub title: String,
     pub artist: String,
     pub album: String,
@@ -71,6 +68,16 @@ pub struct Live {
     pub position: f32,
     pub length: f32,
     pub player: String,
+}
+#[derive(Default, Clone, PartialEq)]
+pub struct Live {
+    /// Values for each entry of `widgets::SENSORS`.
+    pub sensors: [Option<f32>; SENSORS.len()],
+    pub history: [Vec<f32>; SENSORS.len()],
+    /// Active MPRIS player across all media sources (for the Media widget).
+    pub media: Media,
+    /// Active dedicated music player only (for the Volume Mixer transport bar).
+    pub music: Media,
     pub volume: u32,
     pub muted: bool,
     pub apps: Vec<AppVolume>,
@@ -146,6 +153,8 @@ fn art(url: &str) -> Option<PathBuf> {
 /// state costs a socket round trip instead of spawning busctl each time.
 struct Mpris {
     conn: zbus::blocking::Connection,
+    /// Cached music-player classification per active MPRIS bus name.
+    music_cache: HashMap<String, bool>,
 }
 
 impl Mpris {
@@ -155,7 +164,10 @@ impl Mpris {
             .method_timeout(std::time::Duration::from_millis(400))
             .build()
             .ok()?;
-        Some(Self { conn })
+        Some(Self {
+            conn,
+            music_cache: HashMap::new(),
+        })
     }
     fn players(&self) -> Vec<String> {
         let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(&self.conn) else {
@@ -171,6 +183,15 @@ impl Mpris {
             })
             .unwrap_or_default()
     }
+    fn root_proxy(&self, player: &str) -> Option<zbus::blocking::Proxy<'static>> {
+        zbus::blocking::Proxy::new(
+            &self.conn,
+            player.to_string(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2",
+        )
+        .ok()
+    }
     fn proxy(&self, player: &str) -> Option<zbus::blocking::Proxy<'static>> {
         zbus::blocking::Proxy::new(
             &self.conn,
@@ -180,6 +201,223 @@ impl Mpris {
         )
         .ok()
     }
+    fn is_music_player(&mut self, player: &str) -> bool {
+        if let Some(&cached) = self.music_cache.get(player) {
+            return cached;
+        }
+        let (desktop_entry, identity, mimes) = match self.root_proxy(player) {
+            Some(root) => (
+                root.get_property::<String>("DesktopEntry")
+                    .unwrap_or_default(),
+                root.get_property::<String>("Identity").unwrap_or_default(),
+                root.get_property::<Vec<String>>("SupportedMimeTypes")
+                    .unwrap_or_default(),
+            ),
+            None => (String::new(), String::new(), Vec::new()),
+        };
+        let is_music = classify_music_player(
+            player,
+            &desktop_entry,
+            &identity,
+            &mimes,
+            crate::feeds::desktop_music_player,
+        );
+        self.music_cache.insert(player.to_string(), is_music);
+        is_music
+    }
+    fn read_media(&self, chosen: Option<(String, bool)>) -> Media {
+        let Some((player, playing)) = chosen else {
+            return Media::default();
+        };
+        let Some(proxy) = self.proxy(&player) else {
+            return Media {
+                player,
+                playing,
+                ..Default::default()
+            };
+        };
+        let meta = match proxy.get_property::<zbus::zvariant::OwnedValue>("Metadata") {
+            Ok(value) => parse_metadata(&value),
+            Err(_) => Metadata::default(),
+        };
+        Media {
+            title: meta.title.unwrap_or_else(|| "Unknown title".into()),
+            artist: meta.artist.unwrap_or_default(),
+            album: meta.album.unwrap_or_default(),
+            art: meta.art.as_deref().and_then(art),
+            playing,
+            length: meta.length.unwrap_or(0) as f32 / 1e6,
+            position: proxy
+                .get_property::<i64>("Position")
+                .map(|us| us as f32 / 1e6)
+                .unwrap_or(0.),
+            player,
+        }
+    }
+}
+
+/// Well-known dedicated music players (including CLI/daemon players that may
+/// not ship a `.desktop` file).
+const KNOWN_MUSIC_PLAYERS: &[&str] = &[
+    "amarok",
+    "amberol",
+    "audacious",
+    "audirvana",
+    "banshee",
+    "cantata",
+    "cider",
+    "clementine",
+    "cmus",
+    "deadbeef",
+    "deezer",
+    "elisa",
+    "euphonica",
+    "exaile",
+    "feishin",
+    "fooyin",
+    "g4music",
+    "gapless",
+    "gmusicbrowser",
+    "goodvibes",
+    "guayadeque",
+    "harmonoid",
+    "high-tide",
+    "juk",
+    "kew",
+    "lollypop",
+    "lxmusic",
+    "moc",
+    "monophony",
+    "mpd",
+    "mpdris2",
+    "musikcube",
+    "navidrome",
+    "ncspot",
+    "nuclear",
+    "nuvola",
+    "overture",
+    "pear-desktop",
+    "plexamp",
+    "pragha",
+    "qobuz",
+    "qmmp",
+    "quodlibet",
+    "rhythmbox",
+    "roon",
+    "sayonara",
+    "shortwave",
+    "sonixd",
+    "spotify",
+    "spotify_player",
+    "spotifyd",
+    "strawberry",
+    "supersonic",
+    "tauon",
+    "tauonmb",
+    "termusic",
+    "tidal-hifi",
+    "viper music",
+    "viper_music",
+    "yarock",
+    "youtube-music",
+];
+
+/// Bus-name bases that bridge browsers or remote devices rather than being
+/// dedicated music players.
+const NON_MUSIC_BUS_BASES: &[&str] = &[
+    "plasma-browser-integration",
+    "kdeconnect",
+    "gsconnect",
+    "firefox",
+    "mozilla",
+    "brave",
+    "vivaldi",
+    "opera",
+    "edge",
+    "zen",
+    "helium",
+    "librewolf",
+    "floorp",
+    "waterfox",
+    "ladybird",
+    "epiphany",
+    "falkon",
+    "qutebrowser",
+];
+
+fn normalize_token(s: &str) -> String {
+    let s = s.trim().to_ascii_lowercase();
+    s.strip_suffix(".desktop").unwrap_or(&s).to_string()
+}
+
+fn mpris_bus_base(bus_name: &str) -> String {
+    let rest = bus_name
+        .strip_prefix("org.mpris.MediaPlayer2.")
+        .unwrap_or(bus_name);
+    let base = rest.split(".instance").next().unwrap_or(rest);
+    base.to_ascii_lowercase()
+}
+
+fn matches_known_music(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if KNOWN_MUSIC_PLAYERS.contains(&token) {
+        return true;
+    }
+    token
+        .rsplit('.')
+        .next()
+        .is_some_and(|tail| KNOWN_MUSIC_PLAYERS.contains(&tail))
+}
+
+/// Decide whether an MPRIS player is a dedicated music player, excluding web
+/// browsers (YouTube, etc.), video players, DAWs, and chat apps.
+pub(crate) fn classify_music_player(
+    bus_name: &str,
+    desktop_entry: &str,
+    identity: &str,
+    supported_mimes: &[String],
+    desktop_lookup: impl Fn(&str, &str, &str) -> Option<bool>,
+) -> bool {
+    let bus_base = mpris_bus_base(bus_name);
+    if matches!(
+        bus_base.as_str(),
+        "plasma-browser-integration" | "kdeconnect" | "gsconnect"
+    ) {
+        return false;
+    }
+    let de = normalize_token(desktop_entry);
+    let id = normalize_token(identity);
+
+    // Prefer installed `.desktop` metadata first: Electron apps share the
+    // `chromium.instance*` bus name with browsers, so their DesktopEntry or
+    // Identity is what separates e.g. Feishin (music) from Helium (browser).
+    if let Some(is_music) = desktop_lookup(&de, &id, &bus_base) {
+        return is_music;
+    }
+
+    if matches_known_music(&de) || matches_known_music(&id) || matches_known_music(&bus_base) {
+        return true;
+    }
+
+    // If a player declares only audio MIME types (and is not a known browser),
+    // treat it as an audio/music player.
+    let is_browser_bus =
+        bus_base == "chromium" || bus_base == "chrome" || NON_MUSIC_BUS_BASES.contains(&bus_base.as_str());
+    if !is_browser_bus && !supported_mimes.is_empty() {
+        let has_audio = supported_mimes
+            .iter()
+            .any(|m| m.trim().to_ascii_lowercase().starts_with("audio/"));
+        let has_video = supported_mimes
+            .iter()
+            .any(|m| m.trim().to_ascii_lowercase().starts_with("video/"));
+        if has_audio && !has_video {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Dictionary values in `a{sv}` arrive wrapped in a variant; strip that.
@@ -226,7 +464,7 @@ struct Metadata {
 
 fn parse_metadata(value: &Value<'_>) -> Metadata {
     let mut meta = Metadata::default();
-    let Value::Dict(dict) = value else {
+    let Value::Dict(dict) = unwrap(value) else {
         return meta;
     };
     for (key, value) in dict.iter() {
@@ -318,14 +556,20 @@ impl Live {
         if guard.is_none() {
             *guard = Mpris::connect();
         }
-        let Some(bus) = guard.as_ref() else {
+        let Some(bus) = guard.as_mut() else {
             return;
         };
         let players = bus.players();
+        bus.music_cache
+            .retain(|name, _| players.iter().any(|p| p == name));
         // Prefer a playing player, then a paused one, then any other: a browser
         // with an idle media session should not hide a paused music player.
-        let mut chosen: Option<(String, bool)> = None;
-        let mut best_rank = 0;
+        // Track both the best overall player (Media widget) and the best
+        // dedicated music player (Volume Mixer bar).
+        let mut best_media: Option<(String, bool)> = None;
+        let mut best_media_rank = 0;
+        let mut best_music: Option<(String, bool)> = None;
+        let mut best_music_rank = 0;
         for player in &players {
             let Some(proxy) = bus.proxy(player) else {
                 continue;
@@ -339,43 +583,25 @@ impl Live {
                 "Paused" => 2,
                 _ => 1,
             };
-            if rank > best_rank {
-                best_rank = rank;
-                chosen = Some((player.clone(), playing));
+            if rank > best_media_rank {
+                best_media_rank = rank;
+                best_media = Some((player.clone(), playing));
             }
-            if playing {
+            if rank > best_music_rank && bus.is_music_player(player) {
+                best_music_rank = rank;
+                best_music = Some((player.clone(), playing));
+            }
+            if best_media_rank == 3 && best_music_rank == 3 {
                 break;
             }
         }
-        let Some((player, playing)) = chosen else {
-            self.playing = false;
-            self.player.clear();
-            self.title = "No active media".into();
-            self.artist.clear();
-            self.album.clear();
-            self.art = None;
-            self.position = 0.;
-            self.length = 0.;
-            return;
+        let same = best_media == best_music;
+        self.media = bus.read_media(best_media);
+        self.music = if same {
+            self.media.clone()
+        } else {
+            bus.read_media(best_music)
         };
-        self.playing = playing;
-        self.player = player;
-        let Some(proxy) = bus.proxy(&self.player) else {
-            return;
-        };
-        let meta = match proxy.get_property::<zbus::zvariant::OwnedValue>("Metadata") {
-            Ok(value) => parse_metadata(&value),
-            Err(_) => Metadata::default(),
-        };
-        self.title = meta.title.unwrap_or_else(|| "Unknown title".into());
-        self.artist = meta.artist.unwrap_or_default();
-        self.album = meta.album.unwrap_or_default();
-        self.art = meta.art.as_deref().and_then(art);
-        self.length = meta.length.unwrap_or(0) as f32 / 1e6;
-        self.position = proxy
-            .get_property::<i64>("Position")
-            .map(|us| us as f32 / 1e6)
-            .unwrap_or(0.);
     }
     pub fn sample_audio(&mut self) {
         // A failed or timed-out poll must not blank the mixer: when `wpctl` or
@@ -503,4 +729,108 @@ pub fn toggle_mute(app: Option<u32>) {
         None => spawn("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]),
     }
     wake();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classify_music_player;
+
+    fn no_desktop(_: &str, _: &str, _: &str) -> Option<bool> {
+        None
+    }
+
+    #[test]
+    fn filters_browsers_and_non_music_players() {
+        // Browser on Chromium MPRIS bus with desktop classification.
+        assert!(!classify_music_player(
+            "org.mpris.MediaPlayer2.chromium.instance3226669",
+            "helium",
+            "Helium",
+            &[],
+            |de, _, _| (de == "helium").then_some(false),
+        ));
+        // Browser with no desktop file found.
+        assert!(!classify_music_player(
+            "org.mpris.MediaPlayer2.chromium.instance1234",
+            "chromium",
+            "Chromium",
+            &[],
+            no_desktop,
+        ));
+        assert!(!classify_music_player(
+            "org.mpris.MediaPlayer2.firefox.instance_1_2",
+            "firefox",
+            "Mozilla Firefox",
+            &[],
+            no_desktop,
+        ));
+        // KDE Plasma Browser Integration is always excluded even if its metadata
+        // looks unusual.
+        assert!(!classify_music_player(
+            "org.mpris.MediaPlayer2.plasma-browser-integration",
+            "spotify",
+            "Spotify",
+            &[],
+            |_, _, _| Some(true),
+        ));
+        // Video player with video + audio MIME types.
+        assert!(!classify_music_player(
+            "org.mpris.MediaPlayer2.mpv",
+            "mpv",
+            "mpv",
+            &["audio/mpeg".into(), "video/mp4".into()],
+            no_desktop,
+        ));
+    }
+
+    #[test]
+    fn allows_dedicated_music_players_including_electron_and_daemons() {
+        // Electron music player sharing the chromium.instance bus name.
+        assert!(classify_music_player(
+            "org.mpris.MediaPlayer2.chromium.instance9999",
+            "feishin",
+            "Feishin",
+            &[],
+            |de, _, _| (de == "feishin").then_some(true),
+        ));
+        // Native players matched via desktop metadata.
+        assert!(classify_music_player(
+            "org.mpris.MediaPlayer2.overture",
+            "overture",
+            "Overture",
+            &[],
+            |de, _, _| (de == "overture").then_some(true),
+        ));
+        // CLI/daemon players without desktop files.
+        assert!(classify_music_player(
+            "org.mpris.MediaPlayer2.mpd",
+            "",
+            "Music Player Daemon",
+            &[],
+            no_desktop,
+        ));
+        assert!(classify_music_player(
+            "org.mpris.MediaPlayer2.ncspot",
+            "",
+            "ncspot",
+            &[],
+            no_desktop,
+        ));
+        // Reverse-DNS bus name for a known player.
+        assert!(classify_music_player(
+            "org.mpris.MediaPlayer2.io.bassi.Amberol",
+            "",
+            "Amberol",
+            &[],
+            no_desktop,
+        ));
+        // Unknown audio-only player identified by SupportedMimeTypes.
+        assert!(classify_music_player(
+            "org.mpris.MediaPlayer2.customplayer",
+            "",
+            "CustomPlayer",
+            &["audio/flac".into(), "audio/mpeg".into()],
+            no_desktop,
+        ));
+    }
 }

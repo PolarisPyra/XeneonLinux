@@ -673,7 +673,8 @@ fn gauge(b: Bounds<Pixels>, ratio: f32, color: Rgba, win: &mut Window) {
 }
 
 fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
-    let l = c.live;
+    let m = &c.live.media;
+    let has_media = !m.player.is_empty();
     let tall = tile.1 > tile.0 * 0.6;
     // Every text block sets an explicit compact line height, so the whole
     // stack can be measured up front: the artwork takes whatever height is
@@ -708,17 +709,22 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .justify_center()
         .text_size(c.font(art_size * 0.35))
         .text_color(c.dim())
-        .child(match l.art.clone() {
+        .child(match m.art.clone() {
             Some(p) => image(p, true).into_any_element(),
             None => Icon::Music.el(art_size * 0.35, c.dim()).into_any_element(),
         });
-    let progress = if l.length > 0. {
-        (l.position / l.length).clamp(0., 1.)
+    let progress = if m.length > 0. {
+        (m.position / m.length).clamp(0., 1.)
     } else {
         0.
     };
     let mmss = |s: f32| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
-    let (p1, p2, p3) = (l.player.clone(), l.player.clone(), l.player.clone());
+    let (p1, p2, p3) = (m.player.clone(), m.player.clone(), m.player.clone());
+    let now_title = if has_media {
+        m.title.clone()
+    } else {
+        "No active media".to_string()
+    };
     let info = div()
         .flex_1()
         .min_w_0()
@@ -732,7 +738,7 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .line_height(relative(line))
                 .font_weight(FontWeight::BOLD)
                 .truncate()
-                .child(l.title.clone()),
+                .child(now_title),
         )
         .child(
             div()
@@ -740,10 +746,10 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .line_height(relative(line))
                 .text_color(c.dim())
                 .truncate()
-                .child(if l.album.is_empty() {
-                    l.artist.clone()
+                .child(if m.album.is_empty() {
+                    m.artist.clone()
                 } else {
-                    format!("{} — {}", l.artist, l.album)
+                    format!("{} — {}", m.artist, m.album)
                 }),
         )
         .child(
@@ -767,8 +773,8 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .text_size(c.font(f_time))
                 .line_height(relative(line))
                 .text_color(c.dim())
-                .child(mmss(l.position))
-                .child(mmss(l.length)),
+                .child(mmss(m.position))
+                .child(mmss(m.length)),
         )
         .child(
             div()
@@ -788,13 +794,13 @@ fn media(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                 .child(button(
                     c,
                     format!("play-{}", w.id),
-                    if l.playing { Icon::Pause } else { Icon::Play },
+                    if m.playing { Icon::Pause } else { Icon::Play },
                     ctl,
                     {
                         let state = c.state.clone();
                         move || {
                             if let Some(state) = &state {
-                                crate::toggle_play_optimistic(state);
+                                crate::toggle_play_optimistic(state, &p2);
                             }
                             crate::live::media(p2.clone(), "PlayPause");
                         }
@@ -956,8 +962,8 @@ const FADER_CAP_H: f32 = 47.;
 const FADER_CAP_W: f32 = 21.;
 const FADER_DOTS: usize = 13;
 
-/// Viper Mixer palette: dark chrome, flat sections, thin dividers, amber level
-/// accents and a green "playing" indicator.
+/// Viper Mixer palette: dark chrome, flat sections, thin dividers and amber
+/// level accents.
 const V_BG: u32 = 0x0f0f10;
 const V_HEAD_TOP: u32 = 0x2c2c2f;
 const V_HEAD_BOT: u32 = 0x252527;
@@ -967,7 +973,7 @@ const V_TEXT: u32 = 0xdedee0;
 const V_TEXT2: u32 = 0xa9a9ae;
 const V_DIM: u32 = 0x707076;
 const V_AMBER: u32 = 0xf5a524;
-const V_GREEN: u32 = 0x3dd68c;
+const V_RED: u32 = 0xe04848;
 
 /// Vertical scale of the fader artwork for a lane `height`. It scales with the
 /// lane so the editor preview and the Edge show the same proportions.
@@ -1278,7 +1284,7 @@ struct Channel {
 }
 
 /// Round power-style button for a channel, after Viper Mixer's channel power
-/// button: a dark raised disc that turns amber-outlined when active (muted).
+/// button: a matte raised disc that turns solid red when active (muted).
 fn power_button(
     c: &Ctx,
     id: String,
@@ -1292,8 +1298,8 @@ fn power_button(
     let bg = if active {
         linear_gradient(
             180.,
-            linear_color_stop(rgb(0x3b2d11), 0.),
-            linear_color_stop(rgb(0x1d1709), 1.),
+            linear_color_stop(rgb(0xd63a3a), 0.),
+            linear_color_stop(rgb(0xb52828), 1.),
         )
     } else {
         linear_gradient(
@@ -1302,8 +1308,7 @@ fn power_button(
             linear_color_stop(rgb(0x28282c), 1.),
         )
     };
-    let border = if active { rgb(V_AMBER) } else { rgb(0x151517) };
-    let icon_color = if active { rgb(V_AMBER) } else { rgb(0xcfcfd3) };
+    let icon_color = if active { rgb(0xffffff) } else { rgb(0xcfcfd3) };
     let el = div()
         .id(SharedString::from(id))
         .flex_none()
@@ -1313,18 +1318,27 @@ fn power_button(
         .size(unit(size))
         .rounded_full()
         .bg(bg)
-        .border_1()
-        .border_color(border)
         .shadow(vec![
-            BoxShadow::new(px(0.), unit(size * 0.04), rgba(0x000000a0).into())
+            BoxShadow::new(px(0.), unit(size * 0.04), rgba(0x00000080).into())
                 .blur_radius(unit(size * 0.08)),
-            BoxShadow::new(px(0.), unit(-size * 0.015), rgba(0xffffff14).into())
-                .blur_radius(unit(size * 0.03)),
         ])
         .child(icon.el(size * c.scale * 0.44, icon_color));
     if c.interactive && enabled {
+        let hover_bg = if active {
+            linear_gradient(
+                180.,
+                linear_color_stop(rgb(0xe04848), 0.),
+                linear_color_stop(rgb(0xc23030), 1.),
+            )
+        } else {
+            linear_gradient(
+                180.,
+                linear_color_stop(rgb(0x4c4c52), 0.),
+                linear_color_stop(rgb(0x323237), 1.),
+            )
+        };
         el.cursor_pointer()
-            .hover(|d| d.border_color(rgb(0x4a4a50)))
+            .hover(move |d| d.bg(hover_bg))
             .on_click(move |_, window, _| {
                 f();
                 window.refresh();
@@ -1335,32 +1349,21 @@ fn power_button(
     }
 }
 
-/// Rounded toolbar button after Viper Mixer's top-bar buttons: a dark gradient
-/// chip with a hairline border, outlined in amber when active.
+/// Rounded toolbar button for the mixer's transport bar: a neutral dark chip
+/// with no border or active colour tint.
 fn toolbar_button(
     c: &Ctx,
     id: String,
     icon: Icon,
     w: f32,
     h: f32,
-    active: bool,
     f: impl Fn() + 'static,
 ) -> AnyElement {
-    let bg = if active {
-        linear_gradient(
-            180.,
-            linear_color_stop(rgb(0x35290f), 0.),
-            linear_color_stop(rgb(0x1e1809), 1.),
-        )
-    } else {
-        linear_gradient(
-            180.,
-            linear_color_stop(rgb(0x313134), 0.),
-            linear_color_stop(rgb(0x202023), 1.),
-        )
-    };
-    let border = if active { rgb(V_AMBER) } else { rgb(0x3a3a3e) };
-    let icon_color = if active { rgb(V_AMBER) } else { rgb(0xd2d2d6) };
+    let bg = linear_gradient(
+        180.,
+        linear_color_stop(rgb(0x313134), 0.),
+        linear_color_stop(rgb(0x202023), 1.),
+    );
     let el = div()
         .id(SharedString::from(id))
         .flex_none()
@@ -1371,12 +1374,16 @@ fn toolbar_button(
         .h(c.px(h))
         .rounded(c.px(8.))
         .bg(bg)
-        .border_1()
-        .border_color(border)
-        .child(icon.el(h * c.scale * 0.42, icon_color));
+        .child(icon.el(h * c.scale * 0.42, rgb(0xd2d2d6)));
     if c.interactive {
         el.cursor_pointer()
-            .hover(|d| d.border_color(rgb(0x55555c)))
+            .hover(|d| {
+                d.bg(linear_gradient(
+                    180.,
+                    linear_color_stop(rgb(0x3b3b40), 0.),
+                    linear_color_stop(rgb(0x29292d), 1.),
+                ))
+            })
             .on_click(move |_, window, _| {
                 f();
                 window.refresh();
@@ -1390,6 +1397,232 @@ fn toolbar_button(
 /// Text colour for the mixer's neutral chrome.
 fn vtext(hex: u32) -> Rgba {
     rgb(hex)
+}
+
+const MARQUEE_PAUSE_SECS: f32 = 1.8;
+
+/// Horizontal scroll offset for a continuous marquee loop. Holds at 0 for
+/// `MARQUEE_PAUSE_SECS` so the beginning of a track name is readable before
+/// scrolling smoothly to the repeated copy.
+fn marquee_offset(elapsed: f32, text_w: f32, view_w: f32, gap: f32, speed: f32) -> f32 {
+    if text_w <= view_w + 1.0 || speed <= 0.0 {
+        return 0.0;
+    }
+    let cycle_dist = text_w + gap;
+    let period = MARQUEE_PAUSE_SECS + cycle_dist / speed;
+    let t = elapsed.max(0.0) % period;
+    if t < MARQUEE_PAUSE_SECS {
+        0.0
+    } else {
+        (t - MARQUEE_PAUSE_SECS) * speed
+    }
+}
+
+/// Elapsed seconds since `text` was first shown for `key`, resetting whenever
+/// the text changes so new tracks always begin readable at offset 0.
+fn marquee_elapsed(key: (u64, u8), text: &str) -> f32 {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+        time::Instant,
+    };
+    type MarqueeEpochs = HashMap<(u64, u8), (String, Instant)>;
+    static EPOCHS: OnceLock<Mutex<MarqueeEpochs>> = OnceLock::new();
+    let map = EPOCHS.get_or_init(Default::default);
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    match guard.get_mut(&key) {
+        Some((prev, started)) if prev == text => {
+            now.saturating_duration_since(*started).as_secs_f32()
+        }
+        _ => {
+            guard.insert(key, (text.to_string(), now));
+            0.0
+        }
+    }
+}
+
+/// Single-line text that shrinks to its natural width up to `max_width` and
+/// smoothly marquee-scrolls inside a clipped viewport whenever it overflows.
+struct MarqueeText {
+    key: (u64, u8),
+    text: SharedString,
+    font_size: Pixels,
+    weight: FontWeight,
+    color: Rgba,
+    fade_bg: Rgba,
+    max_width: Pixels,
+    scale: f32,
+    animate: bool,
+}
+
+impl Element for MarqueeText {
+    type RequestLayoutState = (ShapedLine, Pixels);
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut font = window.text_style().font();
+        font.weight = self.weight;
+        let line = window.text_system().shape_line(
+            self.text.clone(),
+            self.font_size,
+            &[TextRun {
+                len: self.text.len(),
+                font,
+                color: self.color.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            }],
+            None,
+        );
+        let line_height = self.font_size * 1.25;
+        let width = line.width.min(self.max_width);
+        let style = Style {
+            size: size(width.into(), line_height.into()),
+            ..Default::default()
+        };
+        (window.request_layout(style, [], cx), (line, line_height))
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (line, line_height) = request_layout;
+        let text_w = f32::from(line.width);
+        let view_w = f32::from(bounds.size.width);
+        let overflow = text_w > view_w + 1.0;
+        let gap = (48.0 * self.scale).max(24.0);
+        let speed = (42.0 * self.scale).max(20.0);
+        let offset = if overflow && self.animate {
+            marquee_offset(
+                marquee_elapsed(self.key, self.text.as_ref()),
+                text_w,
+                view_w,
+                gap,
+                speed,
+            )
+        } else {
+            0.0
+        };
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            let _ = line.paint(
+                point(bounds.origin.x - px(offset), bounds.origin.y),
+                *line_height,
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+            if overflow && offset > 0.0 {
+                let _ = line.paint(
+                    point(
+                        bounds.origin.x - px(offset) + px(text_w + gap),
+                        bounds.origin.y,
+                    ),
+                    *line_height,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            if overflow {
+                let fade_w = (14.0 * self.scale).min(view_w * 0.25);
+                let clear = Rgba {
+                    a: 0.0,
+                    ..self.fade_bg
+                };
+                let right = Bounds::new(
+                    point(bounds.right() - px(fade_w), bounds.origin.y),
+                    size(px(fade_w), bounds.size.height),
+                );
+                window.paint_quad(fill(
+                    right,
+                    linear_gradient(
+                        90.,
+                        linear_color_stop(clear, 0.),
+                        linear_color_stop(self.fade_bg, 1.),
+                    ),
+                ));
+                if offset > 0.5 {
+                    let left = Bounds::new(
+                        bounds.origin,
+                        size(px(fade_w), bounds.size.height),
+                    );
+                    window.paint_quad(fill(
+                        left,
+                        linear_gradient(
+                            90.,
+                            linear_color_stop(self.fade_bg, 0.),
+                            linear_color_stop(clear, 1.),
+                        ),
+                    ));
+                }
+            }
+        });
+        if overflow && self.animate {
+            window.request_animation_frame();
+        }
+    }
+}
+
+fn marquee(
+    c: &Ctx,
+    key: (u64, u8),
+    text: String,
+    font_size: f32,
+    weight: FontWeight,
+    color: Rgba,
+    max_width: f32,
+) -> MarqueeText {
+    let clean: String = text
+        .chars()
+        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
+        .collect();
+    MarqueeText {
+        key,
+        text: SharedString::from(clean),
+        font_size: c.font(font_size),
+        weight,
+        color,
+        fade_bg: rgb(V_BG),
+        max_width: c.px(max_width),
+        scale: c.scale,
+        animate: c.interactive,
+    }
 }
 
 /// Interactive vertical fader track for one channel. Tapping sets the level at
@@ -1729,7 +1962,7 @@ fn channel_strip(
                 .text_size(c.font(f_label))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if ch.muted && !ch.empty {
-                    vtext(V_AMBER)
+                    vtext(V_RED)
                 } else {
                     vtext(V_DIM)
                 })
@@ -1884,29 +2117,30 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
     } else {
         44.
     };
-    let (p1, p2, p3) = (l.player.clone(), l.player.clone(), l.player.clone());
-    let has_media = !l.title.is_empty();
-    let now_title = if has_media {
-        l.title.clone()
+    let m = &l.music;
+    let (p1, p2, p3) = (m.player.clone(), m.player.clone(), m.player.clone());
+    let has_media = !m.player.is_empty();
+    let now_artist = if !has_media {
+        String::new()
+    } else if m.album.is_empty() {
+        m.artist.clone()
     } else {
-        "No active media".to_string()
-    };
-    let now_artist = if l.album.is_empty() {
-        l.artist.clone()
-    } else {
-        format!("{} — {}", l.artist, l.album)
+        format!("{} — {}", m.artist, m.album)
     };
     let state_play = c.state.clone();
     let play_btn = toolbar_button(
         c,
         format!("vfplay-{}", w.id),
-        if l.playing { Icon::Pause } else { Icon::Play },
+        if has_media && m.playing {
+            Icon::Pause
+        } else {
+            Icon::Play
+        },
         bh + if tight { 8. } else { 14. },
         bh,
-        l.playing,
         move || {
             if let Some(state) = &state_play {
-                crate::toggle_play_optimistic(state);
+                crate::toggle_play_optimistic(state, &p2);
             }
             crate::live::media(p2.clone(), "PlayPause");
         },
@@ -1917,7 +2151,6 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         Icon::Prev,
         bh + if tight { 2. } else { 4. },
         bh,
-        false,
         move || crate::live::media(p1.clone(), "Previous"),
     );
     let next_btn = toolbar_button(
@@ -1926,10 +2159,9 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         Icon::Next,
         bh + if tight { 2. } else { 4. },
         bh,
-        false,
         move || crate::live::media(p3.clone(), "Next"),
     );
-    let art = match l.art.clone() {
+    let art = match m.art.clone() {
         Some(p) => div()
             .flex_none()
             .size(c.px(art_sz))
@@ -1952,100 +2184,79 @@ fn vfaders(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
             .child(Icon::Music.el(art_sz * c.scale * 0.42, vtext(V_DIM)))
             .into_any_element(),
     };
-    let mut info = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .items_start()
-        .gap(c.px(2.))
-        .child(
-            div()
-                .w_full()
-                .truncate()
-                .text_left()
-                .text_size(c.font(f_track))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if has_media {
-                    vtext(V_TEXT)
-                } else {
-                    vtext(V_DIM)
-                })
-                .child(now_title),
-        );
-    if !now_artist.is_empty() && !tight {
-        info = info.child(
-            div()
-                .w_full()
-                .truncate()
-                .text_left()
-                .text_size(c.font(f_artist))
-                .text_color(vtext(0x8a8a90))
-                .child(now_artist),
-        );
-    }
-    // Status pill, like Viper's accent-outlined PipeWire chip.
-    let (pill_label, pill_color, pill_bg) = if !has_media {
-        ("Idle", 0x8a8a90u32, 0x1b1b1eu32)
-    } else if l.playing {
-        ("Playing", V_GREEN, 0x12261c)
+    let left_w = if tight {
+        125.
+    } else if compact {
+        160.
     } else {
-        ("Paused", 0x8a8a90, 0x1b1b1e)
+        220.
     };
-    let pill = div()
+    let btns_w = bh * 3. + if tight { 26. } else { 44. };
+    let avail = (tile.0 - left_w - art_sz - btns_w - 80.).max(60.);
+    let max_text_w = avail.min(if tight {
+        160.
+    } else if compact {
+        240.
+    } else {
+        360.
+    });
+    let mut track = div()
         .flex_none()
         .flex()
         .items_center()
-        .gap(c.px(7.))
-        .h(c.px(bh * 0.72))
-        .px(c.px(if compact { 8. } else { 12. }))
-        .rounded(c.px(7.))
-        .bg(rgb(pill_bg))
-        .border_1()
-        .border_color(rgb(pill_color))
+        .gap(c.px(if compact { 8. } else { 10. }))
+        .child(art);
+    if has_media {
+        let mut info = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(c.px(2.))
+            .child(marquee(
+                c,
+                (w.id, 0),
+                m.title.clone(),
+                f_track,
+                FontWeight::SEMIBOLD,
+                vtext(V_TEXT),
+                max_text_w,
+            ));
+        if !now_artist.is_empty() && !tight {
+            info = info.child(marquee(
+                c,
+                (w.id, 1),
+                now_artist,
+                f_artist,
+                FontWeight::NORMAL,
+                vtext(0x8a8a90),
+                max_text_w,
+            ));
+        }
+        track = track.child(info);
+    }
+    let playback = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(c.px(if compact {
+            8.
+        } else if has_media {
+            14.
+        } else {
+            10.
+        }))
+        .child(track)
         .child(
             div()
                 .flex_none()
-                .size(c.px(if compact { 6. } else { 8. }))
-                .rounded_full()
-                .bg(rgb(pill_color)),
-        )
-        .child(
-            div()
-                .text_size(c.font(if compact { 12. } else { 15. }))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(pill_color))
-                .child(pill_label),
+                .flex()
+                .items_center()
+                .gap(c.px(if compact { 5. } else { 8. }))
+                .child(prev_btn)
+                .child(play_btn)
+                .child(next_btn),
         );
-    let area_w = if tight {
-        (tile.0 * 0.5).clamp(150., 300.)
-    } else if compact {
-        (tile.0 * 0.56).clamp(210., 420.)
-    } else {
-        (tile.0 * 0.52).clamp(380., 680.)
-    };
-    let mut playback = div()
-        .flex_none()
-        .w(c.px(area_w))
-        .flex()
-        .items_center()
-        .justify_end()
-        .gap(c.px(if compact { 8. } else { 12. }))
-        .child(art)
-        .child(info);
-    if !compact {
-        playback = playback.child(pill);
-    }
-    playback = playback.child(
-        div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(c.px(if compact { 5. } else { 8. }))
-            .child(prev_btn)
-            .child(play_btn)
-            .child(next_btn),
-    );
     let bar = div()
         .flex_none()
         .w_full()
@@ -2290,7 +2501,7 @@ pub fn screen(layout: &Layout, page: usize, c: &Ctx) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use super::fader_percent;
+    use super::{MARQUEE_PAUSE_SECS, fader_percent, marquee_offset};
 
     #[test]
     fn fader_maps_pointer_height_to_percent() {
@@ -2302,5 +2513,23 @@ mod tests {
         // Clamped above the top and below the bottom.
         assert_eq!(fader_percent(100., 200., 0.), 100);
         assert_eq!(fader_percent(100., 200., 900.), 0);
+    }
+
+    #[test]
+    fn marquee_holds_then_loops_only_when_overflowing() {
+        // Text that fits never scrolls.
+        assert_eq!(marquee_offset(5.0, 200., 300., 48., 40.), 0.0);
+        // Overflowing text pauses at 0 before scrolling.
+        assert_eq!(marquee_offset(0.0, 500., 300., 48., 40.), 0.0);
+        assert_eq!(
+            marquee_offset(MARQUEE_PAUSE_SECS - 0.1, 500., 300., 48., 40.),
+            0.0
+        );
+        // After the pause, offset advances linearly at `speed`.
+        let mid = marquee_offset(MARQUEE_PAUSE_SECS + 2.0, 500., 300., 48., 40.);
+        assert!((mid - 80.0).abs() < 0.01);
+        // After a full cycle (pause + (500 + 48) / 40), it returns to the pause.
+        let period = MARQUEE_PAUSE_SECS + 548.0 / 40.0;
+        assert_eq!(marquee_offset(period + 0.2, 500., 300., 48., 40.), 0.0);
     }
 }

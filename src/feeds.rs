@@ -226,6 +226,155 @@ fn data_dirs() -> Vec<PathBuf> {
     v
 }
 
+struct DesktopPlayer {
+    id: String,
+    name: String,
+    wm_class: String,
+    music_player: bool,
+}
+
+/// Decide from a `.desktop` entry's fields whether the application is a
+/// dedicated music/audio player (excluding browsers, video players, DAWs,
+/// mixers, recorders, and chat apps).
+fn desktop_is_music_player(categories: &str, generic_name: &str, mime_types: &str) -> bool {
+    let cats: Vec<&str> = categories
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has = |c: &str| cats.iter().any(|x| x.eq_ignore_ascii_case(c));
+    if has("WebBrowser")
+        || has("Video")
+        || has("TV")
+        || has("Recorder")
+        || has("Sequencer")
+        || has("Midi")
+        || has("Mixer")
+        || has("AudioVideoEditing")
+        || has("InstantMessaging")
+        || has("Chat")
+        || has("VideoConference")
+        || has("Game")
+    {
+        return false;
+    }
+    let has_video_mime = mime_types
+        .split(';')
+        .any(|m| m.trim().to_ascii_lowercase().starts_with("video/"));
+    if has_video_mime && !has("Music") {
+        return false;
+    }
+    let generic = generic_name.to_ascii_lowercase();
+    let gen_music = generic.contains("music player") || generic.contains("audio player");
+    (has("Audio") && has("Player")) || has("Music") || gen_music
+}
+
+fn desktop_players() -> &'static [DesktopPlayer] {
+    static CATALOG: OnceLock<Vec<DesktopPlayer>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut seen = std::collections::HashSet::new();
+        let mut list = Vec::new();
+        for dir in data_dirs() {
+            let Ok(entries) = fs::read_dir(dir.join("applications")) else {
+                continue;
+            };
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().is_none_or(|x| x != "desktop") {
+                    continue;
+                }
+                let id = p.file_stem().unwrap().to_string_lossy().to_ascii_lowercase();
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let text = fs::read_to_string(&p).unwrap_or_default();
+                let mut name = String::new();
+                let mut generic_name = String::new();
+                let mut categories = String::new();
+                let mut mime_types = String::new();
+                let mut wm_class = String::new();
+                let mut hidden = false;
+                let mut in_entry = false;
+                for l in text.lines() {
+                    if l.starts_with('[') {
+                        in_entry = l.trim() == "[Desktop Entry]";
+                        continue;
+                    }
+                    if !in_entry {
+                        continue;
+                    }
+                    match l.split_once('=') {
+                        Some(("Name", v)) if name.is_empty() => name = v.trim().to_ascii_lowercase(),
+                        Some(("GenericName", v)) if generic_name.is_empty() => {
+                            generic_name = v.trim().to_string();
+                        }
+                        Some(("Categories", v)) if categories.is_empty() => {
+                            categories = v.trim().to_string();
+                        }
+                        Some(("MimeType", v)) if mime_types.is_empty() => {
+                            mime_types = v.trim().to_string();
+                        }
+                        Some(("StartupWMClass", v)) if wm_class.is_empty() => {
+                            wm_class = v.trim().to_ascii_lowercase();
+                        }
+                        Some(("Hidden", "true")) => hidden = true,
+                        _ => (),
+                    }
+                }
+                if hidden {
+                    continue;
+                }
+                let music_player = desktop_is_music_player(&categories, &generic_name, &mime_types);
+                list.push(DesktopPlayer {
+                    id,
+                    name,
+                    wm_class,
+                    music_player,
+                });
+            }
+        }
+        list
+    })
+}
+
+/// Look up whether an MPRIS player's installed `.desktop` file classifies it as
+/// a dedicated music player. Returns `None` when no `.desktop` entry matches.
+pub(crate) fn desktop_music_player(
+    desktop_entry: &str,
+    identity: &str,
+    bus_base: &str,
+) -> Option<bool> {
+    let list = desktop_players();
+    if !desktop_entry.is_empty()
+        && let Some(hit) = list.iter().find(|d| {
+            d.id == desktop_entry
+                || d.wm_class == desktop_entry
+                || d.id.rsplit('.').next() == Some(desktop_entry)
+        })
+    {
+        return Some(hit.music_player);
+    }
+    if !identity.is_empty()
+        && let Some(hit) = list
+            .iter()
+            .find(|d| d.name == identity || d.id == identity || d.wm_class == identity)
+    {
+        return Some(hit.music_player);
+    }
+    if !bus_base.is_empty()
+        && bus_base != "chromium"
+        && bus_base != "chrome"
+        && let Some(hit) = list.iter().find(|d| {
+            d.id == bus_base
+                || d.wm_class == bus_base
+                || d.id.rsplit('.').next() == Some(bus_base)
+        })
+    {
+        return Some(hit.music_player);
+    }
+    None
+}
+
 /// Installed launchable desktop applications, sorted by name.
 pub fn apps() -> &'static [crate::widgets::App] {
     static APPS: OnceLock<Vec<crate::widgets::App>> = OnceLock::new();
@@ -459,5 +608,71 @@ mod tests {
                 body: "Line one line two".into()
             }]
         );
+    }
+    #[test]
+    fn desktop_music_classification() {
+        // Dedicated music players pass.
+        assert!(desktop_is_music_player(
+            "AudioVideo;Audio;Player;",
+            "Music Player",
+            "audio/flac;audio/mpeg;"
+        ));
+        assert!(desktop_is_music_player(
+            "AudioVideo;Audio;Player;",
+            "",
+            "audio/flac;audio/mpeg;"
+        ));
+        assert!(desktop_is_music_player(
+            "AudioVideo;Audio;Player;Music;",
+            "Music player",
+            ""
+        ));
+        assert!(desktop_is_music_player(
+            "Audio;Music;Player;AudioVideo;",
+            "",
+            ""
+        ));
+
+        // Browsers, video players, DAWs, mixers, recorders, and taggers are excluded.
+        assert!(!desktop_is_music_player(
+            "Network;WebBrowser;",
+            "Web Browser",
+            ""
+        ));
+        assert!(!desktop_is_music_player(
+            "AudioVideo;Audio;Video;Player;TV;",
+            "Multimedia player",
+            "audio/mpeg;video/mp4;"
+        ));
+        assert!(!desktop_is_music_player(
+            "Qt;KDE;AudioVideo;Player;Video;TV;",
+            "Media Player",
+            "audio/mpeg;video/mp4;"
+        ));
+        assert!(!desktop_is_music_player(
+            "AudioVideo;Player;Recorder;",
+            "Media player",
+            "audio/mpeg;video/mp4;"
+        ));
+        assert!(!desktop_is_music_player(
+            "AudioVideo;Music;Audio;Sequencer;Midi;Mixer;Player;Recorder;",
+            "Digital Audio Workstation",
+            ""
+        ));
+        assert!(!desktop_is_music_player(
+            "AudioVideo;Audio;Music;Sequencer;",
+            "Digital Audio Workstation",
+            ""
+        ));
+        assert!(!desktop_is_music_player(
+            "AudioVideo;Audio;Mixer;",
+            "",
+            ""
+        ));
+        assert!(!desktop_is_music_player(
+            "AudioVideo;Audio;AudioVideoEditing;",
+            "",
+            "audio/mpeg;video/mp4;"
+        ));
     }
 }
