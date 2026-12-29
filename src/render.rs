@@ -3247,33 +3247,67 @@ struct AiProviderCard<'a> {
     reset_credits: Option<u32>,
 }
 
-fn ai_bar_color(win: &ai_usage::UsageWindow) -> Rgba {
+/// Effective used percentage (`0.0..=100.0`) after accounting for disabled
+/// windows and windows whose reset timestamp has already passed.
+fn ai_effective_used(win: &ai_usage::UsageWindow, now_ts: i64) -> f32 {
+    if win.disabled || win.resets_at.is_some_and(|at| at <= now_ts) {
+        0.0
+    } else {
+        win.used_pct.clamp(0.0, 100.0)
+    }
+}
+
+/// Bar fill fraction (`0.0..=1.0`) matching Patchwork's `MIN_FILL = 2%` sliver
+/// so non-zero usage always remains visible.
+fn ai_fill_fraction(win: &ai_usage::UsageWindow, now_ts: i64) -> f32 {
+    let used = ai_effective_used(win, now_ts);
+    if used > 0.0 {
+        (used.max(2.0) / 100.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Semantic bar color matching Patchwork's thresholds (`>= 90%` danger,
+/// `>= 70%` warning, `< 70%` healthy).
+fn ai_bar_color(win: &ai_usage::UsageWindow, now_ts: i64) -> Rgba {
     if win.disabled {
-        rgba(0xffffff22)
-    } else if win.remaining_pct < 20.0 {
+        return rgba(0xffffff22);
+    }
+    let used = ai_effective_used(win, now_ts);
+    if used >= 90.0 {
         rgb(0xe04848)
-    } else if win.remaining_pct < 45.0 {
+    } else if used >= 70.0 {
         rgb(0xf5b800)
     } else {
         rgb(0x34d399)
     }
 }
 
-fn ai_pct_color(win: &ai_usage::UsageWindow) -> Rgba {
+fn ai_pct_color(win: &ai_usage::UsageWindow, now_ts: i64) -> Rgba {
     if win.disabled {
-        rgb(0x8e909c)
-    } else if win.remaining_pct < 20.0 {
+        return rgb(0x8e909c);
+    }
+    let used = ai_effective_used(win, now_ts);
+    if used >= 90.0 {
         rgb(0xf87171)
+    } else if used >= 70.0 {
+        rgb(0xf5b800)
     } else {
         rgb(0xf4f4f7)
     }
 }
 
-fn ai_pct_label(win: &ai_usage::UsageWindow) -> String {
+fn ai_pct_label(win: &ai_usage::UsageWindow, now_ts: i64, with_used_suffix: bool) -> String {
     if win.disabled {
         "Paused".to_string()
     } else {
-        format!("{}%", win.remaining_pct.round().clamp(0., 100.) as u32)
+        let pct = ai_effective_used(win, now_ts).round().clamp(0., 100.) as u32;
+        if with_used_suffix {
+            format!("{pct}% used")
+        } else {
+            format!("{pct}%")
+        }
     }
 }
 
@@ -3477,15 +3511,12 @@ fn ai_usage_preview(
                         .child(pool.name.clone()),
                 );
                 for win in &pool.windows {
-                    let fill_frac = if win.disabled {
-                        0.0
-                    } else {
-                        (win.remaining_pct / 100.0).clamp(0.0, 1.0)
-                    };
+                    let fill_frac = ai_fill_fraction(win, now_ts);
+                    let active_reset = win.resets_at.filter(|&at| at > now_ts);
                     let cd = if win.disabled {
                         "Limit hit".to_string()
                     } else {
-                        ai_usage::fmt_countdown(win.resets_at, now_ts)
+                        ai_usage::fmt_countdown(active_reset, now_ts)
                     };
                     pcol = pcol.child(
                         div()
@@ -3519,8 +3550,12 @@ fn ai_usage_preview(
                                                     .text_size(px(9.))
                                                     .line_height(px(10.))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(ai_pct_color(win))
-                                                    .child(ai_pct_label(win)),
+                                                    .text_color(ai_pct_color(win, now_ts))
+                                                    .child(ai_pct_label(
+                                                        win,
+                                                        now_ts,
+                                                        pool_w_est >= 115.,
+                                                    )),
                                             ),
                                     )
                                     .when(pool_w_est >= 115. && !cd.is_empty(), |d| {
@@ -3547,7 +3582,7 @@ fn ai_usage_preview(
                                                 .h_full()
                                                 .w(relative(fill_frac))
                                                 .rounded_full()
-                                                .bg(ai_bar_color(win)),
+                                                .bg(ai_bar_color(win, now_ts)),
                                         )
                                     }),
                             ),
@@ -3564,11 +3599,7 @@ fn ai_usage_preview(
                     pool.name.as_str()
                 };
                 for (wi, win) in pool.windows.iter().enumerate() {
-                    let fill_frac = if win.disabled {
-                        0.0
-                    } else {
-                        (win.remaining_pct / 100.0).clamp(0.0, 1.0)
-                    };
+                    let fill_frac = ai_fill_fraction(win, now_ts);
                     let left_label = if wi == 0 {
                         short_pool.to_string()
                     } else if pool_w_est < 85. {
@@ -3577,9 +3608,9 @@ fn ai_usage_preview(
                         win.label.clone()
                     };
                     let pct_lbl = if win.disabled && pool_w_est < 85. {
-                        "0%".to_string()
+                        "Paused".to_string()
                     } else {
-                        ai_pct_label(win)
+                        ai_pct_label(win, now_ts, false)
                     };
                     pcol = pcol.child(
                         div()
@@ -3618,7 +3649,7 @@ fn ai_usage_preview(
                                             .text_size(px(7.5))
                                             .line_height(px(9.))
                                             .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ai_pct_color(win))
+                                            .text_color(ai_pct_color(win, now_ts))
                                             .child(pct_lbl),
                                     ),
                             )
@@ -3635,7 +3666,7 @@ fn ai_usage_preview(
                                                 .h_full()
                                                 .w(relative(fill_frac))
                                                 .rounded_full()
-                                                .bg(ai_bar_color(win)),
+                                                .bg(ai_bar_color(win, now_ts)),
                                         )
                                     }),
                             ),
@@ -4014,19 +4045,17 @@ fn ai_usage_widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                             .child(pool.name.clone()),
                     );
 
+                let show_used_word = pool_w >= 300.;
                 for win in &pool.windows {
-                    let fill_frac = if win.disabled {
-                        0.0
-                    } else {
-                        (win.remaining_pct / 100.0).clamp(0.0, 1.0)
-                    };
-                    let countdown = ai_usage::fmt_countdown(win.resets_at, now_ts);
+                    let fill_frac = ai_fill_fraction(win, now_ts);
+                    let active_reset = win.resets_at.filter(|&at| at > now_ts);
+                    let countdown = ai_usage::fmt_countdown(active_reset, now_ts);
                     let reset_text = if win.disabled {
                         "Weekly limit hit".to_string()
                     } else if countdown.is_empty() {
                         String::new()
                     } else if show_local_clock {
-                        let local = ai_usage::fmt_reset_local(win.resets_at, c.now);
+                        let local = ai_usage::fmt_reset_local(active_reset, c.now);
                         if local.is_empty() {
                             format!("Resets in {countdown}")
                         } else {
@@ -4076,8 +4105,12 @@ fn ai_usage_widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                                                     .text_size(c.font(pct_sz))
                                                     .line_height(c.font(pct_sz * 1.15))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(ai_pct_color(win))
-                                                    .child(ai_pct_label(win)),
+                                                    .text_color(ai_pct_color(win, now_ts))
+                                                    .child(ai_pct_label(
+                                                        win,
+                                                        now_ts,
+                                                        show_used_word,
+                                                    )),
                                             ),
                                     )
                                     .when(!reset_text.is_empty(), |d| {
@@ -4105,7 +4138,7 @@ fn ai_usage_widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                                                 .h_full()
                                                 .w(relative(fill_frac))
                                                 .rounded_full()
-                                                .bg(ai_bar_color(win)),
+                                                .bg(ai_bar_color(win, now_ts)),
                                         )
                                     }),
                             ),
@@ -4147,7 +4180,7 @@ fn ai_usage_widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
                         .iter()
                         .flat_map(|g| g.windows.iter())
                         .filter(|w| !w.disabled)
-                        .filter_map(|w| w.resets_at)
+                        .filter_map(|w| w.resets_at.filter(|&at| at > now_ts))
                         .min();
                     let cd = ai_usage::fmt_countdown(soonest, now_ts);
                     let loc = ai_usage::fmt_reset_local(soonest, c.now);

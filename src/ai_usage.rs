@@ -16,8 +16,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const POLL_INTERVAL: Duration = Duration::from_secs(120);
+const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(12);
+const CODEX_USED_UP: f64 = 99.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -28,12 +29,13 @@ pub enum ProviderKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct UsageWindow {
     pub label: String,
-    /// Remaining quota percentage (`0.0..=100.0`).
-    pub remaining_pct: f32,
+    /// Quota percentage used (`0.0..=100.0`), matching Patchwork's usage bars.
+    pub used_pct: f32,
     /// Exact Unix timestamp (seconds) when this window resets, if known.
     pub resets_at: Option<i64>,
-    /// True when the provider disables this window (for example, Antigravity's
-    /// 5-hour window while the weekly quota is exhausted).
+    /// True when the provider disables/pauses this window (for example,
+    /// Antigravity's 5-hour window while the weekly quota is exhausted, or
+    /// Codex when `ordinaryUsageAllowed == false` / `spendControlReached == true`).
     pub disabled: bool,
 }
 
@@ -144,6 +146,30 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn next_poll_wait() -> Duration {
+    let now = now_unix();
+    let soonest = STORE
+        .get()
+        .and_then(|s| s.snapshot.lock().ok())
+        .and_then(|snap| {
+            snap.groups
+                .iter()
+                .flat_map(|g| g.windows.iter())
+                .filter(|w| !w.disabled)
+                .filter_map(|w| w.resets_at)
+                .min()
+        });
+    match soonest {
+        Some(ts) => {
+            // Wake up ~2s after a window passes its reset timestamp so expired
+            // windows refresh right away instead of waiting for the full poll tick.
+            let secs = (ts - now + 2).max(2) as u64;
+            POLL_INTERVAL.min(Duration::from_secs(secs))
+        }
+        None => POLL_INTERVAL,
+    }
+}
+
 fn worker_loop(rx: mpsc::Receiver<Cmd>) {
     let mut active = false;
     let mut has_fetched = false;
@@ -153,7 +179,7 @@ fn worker_loop(rx: mpsc::Receiver<Cmd>) {
             true
         } else {
             let wait = if active {
-                POLL_INTERVAL
+                next_poll_wait()
             } else {
                 Duration::from_secs(3600)
             };
@@ -417,6 +443,7 @@ fn fetch_antigravity() -> (bool, Result<Vec<UsageGroup>, String>) {
         .cloned()
         .unwrap_or_default();
 
+    let now = now_unix();
     let mut groups = Vec::new();
     for g in groups_val {
         let raw_name = g.get("name").and_then(Value::as_str).unwrap_or("Antigravity");
@@ -435,22 +462,41 @@ fn fetch_antigravity() -> (bool, Result<Vec<UsageGroup>, String>) {
                         .unwrap_or("Limit")
                         .to_string(),
                 };
-                let disabled = b.get("disabled").and_then(Value::as_bool).unwrap_or(false);
-                let remaining_pct = b
+                if b.get("disabled").and_then(Value::as_bool) == Some(true) {
+                    windows.push(UsageWindow {
+                        label,
+                        used_pct: 0.0,
+                        resets_at: None,
+                        disabled: true,
+                    });
+                    continue;
+                }
+                let Some(left) = b
                     .get("remaining_fraction")
                     .and_then(Value::as_f64)
-                    .map(|f| (f as f32 * 100.0).clamp(0.0, 100.0))
-                    .unwrap_or(0.0);
-                let resets_at = b
+                    .map(|f| f.clamp(0.0, 1.0))
+                else {
+                    continue;
+                };
+                let raw_reset = b
                     .get("reset_time")
                     .and_then(Value::as_str)
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                     .map(|dt| dt.timestamp());
+                let expired = raw_reset.is_some_and(|at| at <= now);
+                let used_pct = if expired {
+                    0.0
+                } else {
+                    ((1.0 - left) * 100.0).clamp(0.0, 100.0) as f32
+                };
+                let resets_at = (!expired && (left * 100.0).round() < 100.0)
+                    .then_some(raw_reset)
+                    .flatten();
                 windows.push(UsageWindow {
                     label,
-                    remaining_pct,
+                    used_pct,
                     resets_at,
-                    disabled,
+                    disabled: false,
                 });
             }
         }
@@ -518,9 +564,9 @@ fn fetch_codex() -> (bool, Result<Vec<UsageGroup>, String>) {
 
     if let Some(mut stdin) = child.stdin.take() {
         let reqs = concat!(
-            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"xeneonlinux","version":"0.1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"xeneonlinux","version":"0.1.0"},"capabilities":{"experimentalApi":true}}}"#,
             "\n",
-            r#"{"jsonrpc":"2.0","method":"initialized"}"#,
+            r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#,
             "\n",
             r#"{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}"#,
             "\n"
@@ -577,36 +623,60 @@ fn read_codex_response(
 }
 
 fn parse_codex_result(res: &Value) -> Result<Vec<UsageGroup>, String> {
+    let now = now_unix();
+    let blocked = res.get("ordinaryUsageAllowed").and_then(Value::as_bool) == Some(false)
+        || res.get("spendControlReached").and_then(Value::as_bool) == Some(true);
     let reset_credits = res
         .pointer("/rateLimitResetCredits/availableCount")
         .and_then(Value::as_u64)
         .map(|n| n.min(u32::MAX as u64) as u32);
 
-    let mut groups = Vec::new();
-    if let Some(rl) = res.get("rateLimits")
-        && let Some(g) = parse_codex_limit_block("Codex", rl, reset_credits)
-    {
-        groups.push(g);
-    }
+    let mut snapshots: Vec<(&str, &Value)> = res
+        .get("rateLimitsByLimitId")
+        .and_then(Value::as_object)
+        .map(|map| {
+            let mut items: Vec<(&str, &Value)> = map
+                .iter()
+                .map(|(k, v)| (k.as_str(), v))
+                .filter(|(_, v)| has_codex_windows(v))
+                .collect();
+            items.sort_by_key(|(id, _)| (*id != "codex", *id));
+            items
+        })
+        .unwrap_or_default();
 
-    if let Some(map) = res.get("rateLimitsByLimitId").and_then(Value::as_object) {
-        let primary_id = res
-            .pointer("/rateLimits/limitId")
+    if snapshots.is_empty()
+        && let Some(rl) = res.get("rateLimits")
+        && has_codex_windows(rl)
+    {
+        let id = rl
+            .get("limitId")
+            .or_else(|| rl.get("limit_id"))
             .and_then(Value::as_str)
             .unwrap_or("codex");
-        for (limit_id, rl) in map {
-            if limit_id == primary_id {
-                continue;
-            }
-            let display = rl
-                .get("limitName")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("Codex · {limit_id}"));
-            if let Some(g) = parse_codex_limit_block(&display, rl, None) {
-                groups.push(g);
-            }
+        snapshots.push((id, rl));
+    }
+
+    let mut groups = Vec::new();
+    for (idx, (limit_id, rl)) in snapshots.into_iter().enumerate() {
+        let display = rl
+            .get("limitName")
+            .or_else(|| rl.get("limit_name"))
+            .or_else(|| rl.get("normalModelSlug"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                if limit_id == "codex" || limit_id.is_empty() {
+                    "Codex".to_string()
+                } else {
+                    limit_id.to_string()
+                }
+            });
+        let credits = if idx == 0 { reset_credits } else { None };
+        if let Some(g) = parse_codex_limit_block(&display, rl, credits, now, blocked) {
+            groups.push(g);
         }
     }
 
@@ -616,32 +686,68 @@ fn parse_codex_result(res: &Value) -> Result<Vec<UsageGroup>, String> {
     Ok(groups)
 }
 
+fn has_codex_windows(rl: &Value) -> bool {
+    rl.get("primary").is_some_and(Value::is_object)
+        || rl.get("secondary").is_some_and(Value::is_object)
+}
+
 fn parse_codex_limit_block(
     name: &str,
     rl: &Value,
     reset_credits: Option<u32>,
+    now: i64,
+    blocked: bool,
 ) -> Option<UsageGroup> {
     let plan = rl
         .get("planType")
+        .or_else(|| rl.get("plan_type"))
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(capitalize_plan);
     let mut windows = Vec::new();
     for key in ["primary", "secondary"] {
-        if let Some(w) = rl.get(key)
-            && !w.is_null()
-        {
-            let used = w.get("usedPercent").and_then(Value::as_f64).unwrap_or(0.0);
-            let mins = w
-                .get("windowDurationMins")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let resets_at = w.get("resetsAt").and_then(Value::as_i64);
-            let label = format_window_mins(mins, key == "primary");
+        let Some(w) = rl.get(key).filter(|v| v.is_object()) else {
+            continue;
+        };
+        let Some(used) = w
+            .get("usedPercent")
+            .or_else(|| w.get("used_percent"))
+            .and_then(Value::as_f64)
+        else {
+            continue;
+        };
+        let mins = w
+            .get("windowDurationMins")
+            .or_else(|| w.get("window_minutes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let raw_reset = w
+            .get("resetsAt")
+            .or_else(|| w.get("resets_at"))
+            .and_then(Value::as_i64)
+            .filter(|&s| s > 0)
+            .map(|s| if s > 1_000_000_000_000 { s / 1000 } else { s })
+            .or_else(|| {
+                w.get("resets_in_seconds")
+                    .and_then(Value::as_i64)
+                    .filter(|&s| s > 0)
+                    .map(|s| now + s)
+            });
+        let label = format_window_mins(mins, key == "primary");
+        let expired = raw_reset.is_some_and(|r| r <= now);
+        let effective_used = if expired { 0.0 } else { used.clamp(0.0, 100.0) };
+        if blocked && effective_used < CODEX_USED_UP {
             windows.push(UsageWindow {
                 label,
-                remaining_pct: (100.0 - used as f32).clamp(0.0, 100.0),
-                resets_at,
+                used_pct: 0.0,
+                resets_at: None,
+                disabled: true,
+            });
+        } else {
+            windows.push(UsageWindow {
+                label,
+                used_pct: effective_used as f32,
+                resets_at: raw_reset.filter(|_| !expired),
                 disabled: false,
             });
         }
