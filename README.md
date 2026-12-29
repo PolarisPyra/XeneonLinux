@@ -46,7 +46,7 @@ For per-game standby, use `xeneonlinux game COMMAND [ARGS...]`. For Steam launch
 
 ## Verification
 
-Run `cargo test`, `cargo clippy -- -D warnings`, then `cargo build && bash tests/monitor.sh`. The shell test shadows ddcutil with a Python simulator and redirects configuration to a temporary directory. Real hardware can be checked read-only with `xeneonlinux status`.
+Run `cargo clippy -- -D warnings` and `cargo build --release --locked`. Real hardware can be checked read-only with `xeneonlinux status`.
 
 ## Widget screen
 

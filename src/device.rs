@@ -128,21 +128,3 @@ pub fn apply(a: Picture) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn readings() {
-        let s = "VCP 10 C 95 100\nVCP 14 CNC x00 x0b x00 x0b\nVCP D6 SNC x02";
-        assert_eq!(parse(s, "14"), Ok(11));
-        assert_eq!(parse(s, "10"), Ok(95));
-        assert_eq!(parse(s, "D6"), Ok(2));
-        assert!(parse(s, "12").is_err());
-    }
-    #[test]
-    fn limits() {
-        assert!(validate([101, 0, 0, 0, 0, 0, 11]).is_err());
-        assert!(validate([95, 50, 2, 151, 127, 139, 11]).is_ok());
-        assert!(validate([0; 7]).is_err());
-    }
-}

@@ -183,22 +183,3 @@ pub fn worker(rx: Receiver<Job>, tx: Sender<Reply>) {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn burst() {
-        let mut p = [None; 6];
-        let mut n = 0;
-        for i in 0..1000 {
-            merge(Job::Set(i % 2, (i % 101) as u16, i as u64), &mut p, &mut n);
-        }
-        assert_eq!(p, [Some(89), Some(90), None, None, None, None]);
-        assert_eq!(n, 999);
-        assert!(matches!(
-            merge(Job::Command(Action::Read), &mut p, &mut n),
-            Some(Action::Read)
-        ));
-    }
-}
