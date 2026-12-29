@@ -1508,6 +1508,71 @@ impl Panel {
                     )),
             );
         }
+        if kind == Kind::AiUsage {
+            let snap = crate::ai_usage::snapshot();
+            c = c
+                .child(meta(t, kind.info()))
+                .child(self.toggle_row(
+                    t,
+                    id,
+                    "Antigravity (agy CLI)",
+                    s.ai_show_antigravity,
+                    |s| &mut s.ai_show_antigravity,
+                    cx,
+                ))
+                .child(self.toggle_row(
+                    t,
+                    id,
+                    "Codex (codex app-server)",
+                    s.ai_show_codex,
+                    |s| &mut s.ai_show_codex,
+                    cx,
+                ))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(meta(
+                            t,
+                            if snap.loading {
+                                "Refreshing usage windows…"
+                            } else if let Some(n) = snap.total_reset_credits() {
+                                if n == 0 {
+                                    "Codex usage resets: 0 available"
+                                } else {
+                                    "Codex usage resets available"
+                                }
+                            } else {
+                                "Tap the widget on the Edge to refresh anytime."
+                            },
+                        ))
+                        .child(sec_btn(
+                            t,
+                            format!("ai-refresh-{id}"),
+                            if snap.loading {
+                                "Refreshing…"
+                            } else {
+                                "Refresh now"
+                            },
+                            true,
+                            snap.loading,
+                            cx,
+                            |st, _| {
+                                crate::ai_usage::refresh_now();
+                                st.msg = "Refreshing AI usage…".into();
+                            },
+                        )),
+                );
+            if let Some(err) = &snap.agy_error
+                && s.ai_show_antigravity
+            {
+                c = c.child(muted(t, format!("Antigravity: {err}")));
+            }
+            if let Some(err) = &snap.codex_error
+                && s.ai_show_codex
+            {
+                c = c.child(muted(t, format!("Codex: {err}")));
+            }
+        }
         if matches!(
             kind,
             Kind::Media

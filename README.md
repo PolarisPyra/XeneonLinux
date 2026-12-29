@@ -72,6 +72,7 @@ Screen Setup holds the display mode (landscape or portrait), pages, and **Screen
 | Notifications | Recent desktop notifications from the session bus. |
 | Digital, Flip and Analog Clocks | Time, date, 12/24 hour and optional seconds. |
 | Standby | One-tap display power button on the Edge touchscreen that puts the monitor into standby over DDC/CI. |
+| AI Usage | Live Antigravity (`agy usage --json`) and Codex (`codex app-server --stdio` `account/rateLimits/read`) quota windows, reset countdowns, and available usage reset credits. |
 
 The Edge's own system monitors, weather and web-based widgets (iCUE's HTML widget builder, SimHub, Stream Deck and similar) are not implemented: they need iCUE's Windows service, WebEngine or closed protocols. Embedded live video is not rendered either; Image/Video covers still images and animated GIFs, and YouTube shows the thumbnail.
 

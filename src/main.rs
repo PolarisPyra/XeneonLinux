@@ -1,3 +1,4 @@
+mod ai_usage;
 mod device;
 mod feeds;
 mod ha;
@@ -656,6 +657,7 @@ struct Panel {
     state: State,
     seen_version: u64,
     seen_ha_version: u64,
+    seen_ai_version: u64,
     last_minute: u32,
     last_second: u32,
     /// Pending debounce for text edits: saved once typing pauses.
@@ -960,6 +962,7 @@ impl Panel {
                                 if disk.layout != s.layout {
                                     s.layout = disk.layout;
                                     s.cfg.layout = s.layout.clone();
+                                    ai_usage::set_active(has_ai_usage(&s.layout));
                                     let page = s.layout.active_page.min(s.layout.pages.len() - 1);
                                     s.wpage = page;
                                     s.select(None);
@@ -1006,6 +1009,11 @@ impl Panel {
                         let hv = ha::version();
                         if hv != s.seen_ha_version {
                             s.seen_ha_version = hv;
+                            need = true;
+                        }
+                        let av = ai_usage::version();
+                        if av != s.seen_ai_version {
+                            s.seen_ai_version = av;
                             need = true;
                         }
                         let now = Local::now();
@@ -1059,6 +1067,7 @@ impl Panel {
         let cfg = Config::load();
         ha::configure(cfg.home_assistant.clone());
         let layout = cfg.layout.clone();
+        ai_usage::set_active(has_ai_usage(&layout));
         let layout_page = layout.active_page.min(layout.pages.len().saturating_sub(1));
         let mut panel = Self {
             cfg,
@@ -1066,6 +1075,7 @@ impl Panel {
             state,
             seen_version: 0,
             seen_ha_version: ha::version(),
+            seen_ai_version: ai_usage::version(),
             last_minute: 0,
             last_second: 0,
             edit_pending: false,
@@ -1203,6 +1213,7 @@ impl Panel {
     fn save(&mut self) {
         self.cfg.layout = self.layout.clone();
         ha::configure(self.cfg.home_assistant.clone());
+        ai_usage::set_active(has_ai_usage(&self.layout));
         if self.cfg.save().is_err() {
             self.msg = "Unable to save configuration".into();
         } else {
@@ -2068,12 +2079,22 @@ fn attach_touch(window: &Window, cx: &mut App, app: &Entity<EdgeApp>, layout: Ar
     });
 }
 
+/// Whether any page in the layout contains an AI Usage widget.
+fn has_ai_usage(layout: &Layout) -> bool {
+    layout
+        .pages
+        .iter()
+        .flat_map(|p| p.widgets.iter())
+        .any(|w| w.kind == Kind::AiUsage)
+}
+
 /// Full-window widget surface shown on the Xeneon Edge.
 struct EdgeApp {
     state: State,
     layout: Arc<Mutex<Layout>>,
     seen_version: u64,
     seen_ha_version: u64,
+    seen_ai_version: u64,
     last_minute: u32,
     last_second: u32,
 }
@@ -2115,6 +2136,7 @@ impl EdgeApp {
                             let mut l = v.layout.lock().unwrap();
                             if *l != cfg.layout {
                                 *l = cfg.layout;
+                                ai_usage::set_active(has_ai_usage(&l));
                                 refresh = true;
                             }
                         }
@@ -2132,6 +2154,11 @@ impl EdgeApp {
                     let hv = ha::version();
                     if hv != v.seen_ha_version {
                         v.seen_ha_version = hv;
+                        refresh = true;
+                    }
+                    let av = ai_usage::version();
+                    if av != v.seen_ai_version {
+                        v.seen_ai_version = av;
                         refresh = true;
                     }
                     let now = Local::now();
@@ -2202,6 +2229,7 @@ impl EdgeApp {
             layout,
             seen_version: 0,
             seen_ha_version: ha::version(),
+            seen_ai_version: ai_usage::version(),
             last_minute: 0,
             last_second: 0,
         }
@@ -2211,10 +2239,17 @@ impl EdgeApp {
     fn any_clock(&self, seconds_only: bool) -> bool {
         let l = self.layout.lock().unwrap();
         l.pages.iter().flat_map(|p| p.widgets.iter()).any(|w| {
-            matches!(
-                w.kind,
-                Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock
-            ) && (!seconds_only || w.settings.seconds)
+            if seconds_only {
+                matches!(
+                    w.kind,
+                    Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock
+                ) && w.settings.seconds
+            } else {
+                matches!(
+                    w.kind,
+                    Kind::DigitalClock | Kind::FlipClock | Kind::AnalogClock | Kind::AiUsage
+                )
+            }
         })
     }
     fn has_clock(&self) -> bool {
@@ -2328,6 +2363,7 @@ fn edge_main() {
         return;
     }
     ha::configure(cfg.home_assistant.clone());
+    ai_usage::set_active(has_ai_usage(&cfg.layout));
     let state: State = Arc::new(Mutex::new(Shared::default()));
     sampler(state.clone());
     let layout = Arc::new(Mutex::new(cfg.layout));

@@ -1,6 +1,6 @@
 //! Widget rendering shared by the editor preview and the Edge display surface.
 use crate::{
-    feeds, ha,
+    ai_usage, feeds, ha,
     icons::{self, Icon},
     live::Live,
     widgets::{
@@ -465,6 +465,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         Kind::StreamDeck => stream_deck(w, c, tile),
         Kind::HomeAssistant => home_assistant(w, c, tile),
         Kind::Standby => standby(w, c, tile),
+        Kind::AiUsage => ai_usage_widget(w, c, tile),
         Kind::LaunchApp => {
             if s.apps.is_empty() {
                 empty(c, w.kind, "Add apps in the widget settings").into_any_element()
@@ -3237,6 +3238,975 @@ fn home_assistant(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .child(header)
         .child(grid)
         .into_any_element()
+}
+
+struct AiProviderCard<'a> {
+    title: &'static str,
+    subtitle: String,
+    pools: Vec<&'a ai_usage::UsageGroup>,
+    reset_credits: Option<u32>,
+}
+
+fn ai_bar_color(win: &ai_usage::UsageWindow) -> Rgba {
+    if win.disabled {
+        rgba(0xffffff22)
+    } else if win.remaining_pct < 20.0 {
+        rgb(0xe04848)
+    } else if win.remaining_pct < 45.0 {
+        rgb(0xf5b800)
+    } else {
+        rgb(0x34d399)
+    }
+}
+
+fn ai_pct_color(win: &ai_usage::UsageWindow) -> Rgba {
+    if win.disabled {
+        rgb(0x8e909c)
+    } else if win.remaining_pct < 20.0 {
+        rgb(0xf87171)
+    } else {
+        rgb(0xf4f4f7)
+    }
+}
+
+fn ai_pct_label(win: &ai_usage::UsageWindow) -> String {
+    if win.disabled {
+        "Paused".to_string()
+    } else {
+        format!("{}%", win.remaining_pct.round().clamp(0., 100.) as u32)
+    }
+}
+
+fn ai_flex_weighted(weight: f32) -> Div {
+    let mut d = div().min_w_0().min_h_0();
+    let s = d.style();
+    s.flex_grow = Some(weight);
+    s.flex_shrink = Some(1.0);
+    s.flex_basis = Some(px(0.).into());
+    d
+}
+
+fn ai_usage_preview(
+    w: &Widget,
+    c: &Ctx,
+    tile: (f32, f32),
+    cards: &[AiProviderCard<'_>],
+    reset_credits: Option<u32>,
+    now_ts: i64,
+) -> AnyElement {
+    let real_w = tile.0 * c.scale;
+    let real_h = tile.1 * c.scale;
+    let tiny = real_h < 70.;
+    let pad = if tiny { 4. } else { 6. };
+    let gap = if tiny { 3. } else { 4. };
+    let show_widget_header = real_h >= 54.;
+    let stacked = cards.len() > 1 && real_w < 240. && real_h > 110.;
+
+    let card_rows = if stacked { cards.len() } else { 1 };
+    let header_h = if show_widget_header { 13. } else { 0. };
+    let avail_h = (real_h - 2. * pad - header_h - if show_widget_header { gap } else { 0. }).max(24.);
+    let real_card_h = (avail_h - gap * (card_rows.saturating_sub(1) as f32)) / card_rows as f32;
+    let tall_preview = real_card_h >= 96.;
+    let compact_preview = real_card_h < 52.;
+
+    let total_weight: f32 = cards.iter().map(|card| card.pools.len().max(1) as f32).sum();
+
+    let mut root = div()
+        .id(SharedString::from(format!("ai-usage-prev-{}", w.id)))
+        .size_full()
+        .overflow_hidden()
+        .p(px(pad))
+        .flex()
+        .flex_col()
+        .gap(px(gap));
+
+    if show_widget_header {
+        let mut hdr = div()
+            .flex_none()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .min_w_0()
+                    .child(Icon::AiUsage.el(9., c.accent()))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(9.))
+                            .line_height(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c.fg())
+                            .child("AI Usage"),
+                    ),
+            );
+        if real_w >= 190.
+            && let Some(count) = reset_credits
+        {
+            hdr = hdr.child(
+                div()
+                    .flex_none()
+                    .text_size(px(8.))
+                    .line_height(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if count > 0 {
+                        rgb(0x4ade80)
+                    } else {
+                        rgb(0x9e9fa9)
+                    })
+                    .child(match count {
+                        0 => "0 resets".to_string(),
+                        1 => "1 reset".to_string(),
+                        n => format!("{n} resets"),
+                    }),
+            );
+        }
+        root = root.child(hdr);
+    }
+
+    let mut body = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .flex()
+        .gap(px(gap));
+    body = if stacked {
+        body.flex_col()
+    } else {
+        body.flex_row()
+    };
+
+    for card in cards {
+        let weight = card.pools.len().max(1) as f32;
+        let card_w_est = if stacked {
+            real_w - 2. * pad
+        } else {
+            (real_w - 2. * pad - gap * (cards.len().saturating_sub(1) as f32))
+                * (weight / total_weight.max(1.))
+        };
+        let pool_w_est = card_w_est / card.pools.len().max(1) as f32;
+
+        let mut card_el = if stacked {
+            div().flex_1().min_h_0().w_full()
+        } else {
+            ai_flex_weighted(weight).h_full()
+        };
+        card_el = card_el
+            .overflow_hidden()
+            .px(px(if tall_preview { 8. } else { 6. }))
+            .py(px(if tall_preview { 7. } else { 4. }))
+            .rounded(px(6.))
+            .bg(rgb(0x1b1c20))
+            .border_1()
+            .border_color(rgba(0xffffff12))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(if tall_preview { 5. } else { 2. }));
+
+        if !compact_preview {
+            let mut card_hdr = div()
+                .flex_none()
+                .w_full()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(if tall_preview { 10. } else { 8.5 }))
+                        .line_height(px(if tall_preview { 12. } else { 10. }))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xf4f4f7))
+                        .child(card.title),
+                );
+            if !card.subtitle.is_empty() && card_w_est >= 85. {
+                card_hdr = card_hdr.child(
+                    div()
+                        .flex_none()
+                        .truncate()
+                        .text_size(px(if tall_preview { 8.5 } else { 7.5 }))
+                        .line_height(px(if tall_preview { 10. } else { 9. }))
+                        .text_color(rgb(0x8e909c))
+                        .child(card.subtitle.clone()),
+                );
+            }
+            card_el = card_el.child(card_hdr);
+        }
+
+        let prev_pool_gap = if tall_preview { 8. } else { 6. };
+        let mut pools_inner = div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .gap(px(prev_pool_gap));
+
+        for (pi, pool) in card.pools.iter().enumerate() {
+            if pi > 0 {
+                pools_inner = pools_inner.child(
+                    div()
+                        .flex_none()
+                        .w(px(1.))
+                        .bg(rgba(0xffffff12)),
+                );
+            }
+
+            let mut pcol = ai_flex_weighted(1.0)
+                .flex()
+                .flex_col()
+                .justify_center()
+                .gap(px(if tall_preview { 5. } else { 2.5 }));
+
+            if tall_preview {
+                pcol = pcol.child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .truncate()
+                        .text_size(px(9.))
+                        .line_height(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(0xd4d4dc))
+                        .child(pool.name.clone()),
+                );
+                for win in &pool.windows {
+                    let fill_frac = if win.disabled {
+                        0.0
+                    } else {
+                        (win.remaining_pct / 100.0).clamp(0.0, 1.0)
+                    };
+                    let cd = if win.disabled {
+                        "Limit hit".to_string()
+                    } else {
+                        ai_usage::fmt_countdown(win.resets_at, now_ts)
+                    };
+                    pcol = pcol.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.5))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap(px(4.))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(px(8.))
+                                                    .line_height(px(10.))
+                                                    .text_color(rgb(0xbcbdc6))
+                                                    .child(win.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(9.))
+                                                    .line_height(px(10.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ai_pct_color(win))
+                                                    .child(ai_pct_label(win)),
+                                            ),
+                                    )
+                                    .when(pool_w_est >= 115. && !cd.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(7.5))
+                                                .line_height(px(10.))
+                                                .text_color(rgb(0x8e909c))
+                                                .child(cd),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(3.5))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(rgba(0xffffff14))
+                                    .when(fill_frac > 0.005, |d| {
+                                        d.child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(fill_frac))
+                                                .rounded_full()
+                                                .bg(ai_bar_color(win)),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+            } else {
+                // Compact single-row preview (2x1, 3x1, 1x1, catalog): show pool name + bars cleanly.
+                let short_pool = if pool_w_est < 72. {
+                    match pool.name.as_str() {
+                        "Claude / GPT" => "Claude",
+                        other => other,
+                    }
+                } else {
+                    pool.name.as_str()
+                };
+                for (wi, win) in pool.windows.iter().enumerate() {
+                    let fill_frac = if win.disabled {
+                        0.0
+                    } else {
+                        (win.remaining_pct / 100.0).clamp(0.0, 1.0)
+                    };
+                    let left_label = if wi == 0 {
+                        short_pool.to_string()
+                    } else if pool_w_est < 85. {
+                        "Wk".to_string()
+                    } else {
+                        win.label.clone()
+                    };
+                    let pct_lbl = if win.disabled && pool_w_est < 85. {
+                        "0%".to_string()
+                    } else {
+                        ai_pct_label(win)
+                    };
+                    pcol = pcol.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(7.5))
+                                            .line_height(px(9.))
+                                            .font_weight(if wi == 0 {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if wi == 0 {
+                                                rgb(0xd4d4dc)
+                                            } else {
+                                                rgb(0x9e9fa9)
+                                            })
+                                            .child(left_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(7.5))
+                                            .line_height(px(9.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ai_pct_color(win))
+                                            .child(pct_lbl),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(2.5))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(rgba(0xffffff14))
+                                    .when(fill_frac > 0.005, |d| {
+                                        d.child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(fill_frac))
+                                                .rounded_full()
+                                                .bg(ai_bar_color(win)),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+            }
+
+            pools_inner = pools_inner.child(pcol);
+        }
+
+        let pools_row = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .items_center()
+            .child(pools_inner);
+
+        card_el = card_el.child(pools_row);
+        body = body.child(card_el);
+    }
+
+    root.child(body).into_any_element()
+}
+
+fn ai_usage_widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
+    let snap = ai_usage::snapshot();
+    let s = &w.settings;
+
+    let agy_pools: Vec<&ai_usage::UsageGroup> = if s.ai_show_antigravity {
+        snap.groups
+            .iter()
+            .filter(|g| g.provider == ai_usage::ProviderKind::Antigravity)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let codex_pools: Vec<&ai_usage::UsageGroup> = if s.ai_show_codex {
+        snap.groups
+            .iter()
+            .filter(|g| g.provider == ai_usage::ProviderKind::Codex)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let reset_credits = if s.ai_show_codex {
+        snap.total_reset_credits()
+    } else {
+        None
+    };
+
+    let mut cards: Vec<AiProviderCard<'_>> = Vec::new();
+    if !agy_pools.is_empty() {
+        let subtitle = agy_pools
+            .iter()
+            .find_map(|g| g.plan.clone())
+            .unwrap_or_default();
+        cards.push(AiProviderCard {
+            title: "Antigravity",
+            subtitle,
+            pools: agy_pools,
+            reset_credits: None,
+        });
+    }
+    if !codex_pools.is_empty() {
+        let subtitle = codex_pools
+            .iter()
+            .find_map(|g| g.plan.clone())
+            .unwrap_or_default();
+        cards.push(AiProviderCard {
+            title: "ChatGPT",
+            subtitle,
+            pools: codex_pools,
+            reset_credits,
+        });
+    }
+
+    let now_ts = c.now.timestamp();
+    if (!c.interactive || c.scale < 0.55) && !cards.is_empty() {
+        return ai_usage_preview(w, c, tile, &cards, reset_credits, now_ts);
+    }
+
+    let pad = if tile.1 < 420. { 14. } else { 24. };
+    let gap = if tile.1 < 420. { 10. } else { 16. };
+    let header_sz = if tile.1 < 420. { 19. } else { 24. };
+
+    let mut header = div()
+        .flex_none()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(c.px(12.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(c.px(9.))
+                .min_w_0()
+                .child(Icon::AiUsage.el(header_sz * 0.95 * c.scale, c.accent()))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(c.font(header_sz))
+                        .line_height(c.font(header_sz * 1.15))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c.fg())
+                        .child("AI Usage"),
+                )
+                .when(snap.loading && !cards.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(c.font(header_sz * 0.72))
+                            .line_height(c.font(header_sz * 0.9))
+                            .text_color(c.dim())
+                            .child("Refreshing…"),
+                    )
+                }),
+        );
+
+    if let Some(count) = reset_credits {
+        let fg = if count > 0 {
+            rgb(0x4ade80)
+        } else {
+            rgb(0x9e9fa9)
+        };
+        let label = if tile.0 < 950. {
+            match count {
+                0 => "0 resets".to_string(),
+                1 => "1 reset".to_string(),
+                n => format!("{n} resets"),
+            }
+        } else {
+            match count {
+                0 => "Usage resets: none".to_string(),
+                1 => "Usage resets: 1 available".to_string(),
+                n => format!("Usage resets: {n} available"),
+            }
+        };
+        let reset_hdr_sz = if tile.1 < 420. { 14.5 } else { 18. };
+        header = header.child(
+            div()
+                .flex_none()
+                .text_size(c.font(reset_hdr_sz))
+                .line_height(c.font(reset_hdr_sz * 1.15))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .child(label),
+        );
+    }
+
+    let body: AnyElement = if !s.ai_show_antigravity && !s.ai_show_codex {
+        empty(c, Kind::AiUsage, "Enable Antigravity or Codex in widget settings")
+            .into_any_element()
+    } else if cards.is_empty() {
+        let hint = if snap.loading || snap.updated_at.is_none() {
+            "Reading Antigravity & Codex usage…"
+        } else if !snap.agy_found && !snap.codex_found {
+            "Install and sign in to agy or codex CLI"
+        } else {
+            "Tap to retry fetching usage"
+        };
+        empty(c, Kind::AiUsage, hint).into_any_element()
+    } else {
+        // Stack cards vertically on 1x2 tall columns; otherwise arrange side-by-side
+        // weighted by pool count (2:1 for Antigravity : ChatGPT) so every pool column
+        // gets identical width and alignment.
+        let stacked = cards.len() > 1 && tile.0 < 950. && tile.1 > 460.;
+        let rows_n = if stacked { cards.len() } else { 1 };
+        let total_weight: f32 = cards.iter().map(|card| card.pools.len().max(1) as f32).sum();
+        let avail_w = tile.0 - 2. * pad - if stacked {
+            0.
+        } else {
+            gap * (cards.len().saturating_sub(1) as f32)
+        };
+        let card_h =
+            (tile.1 - 2. * pad - header_sz * 1.2 - gap - gap * (rows_n.saturating_sub(1) as f32))
+                / rows_n as f32;
+
+        let mut container = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .gap(c.px(gap));
+        container = if stacked {
+            container.flex_col()
+        } else {
+            container.flex_row()
+        };
+
+        for card in &cards {
+            let weight = card.pools.len().max(1) as f32;
+            let card_w = if stacked {
+                avail_w
+            } else {
+                avail_w * (weight / total_weight.max(1.))
+            };
+            let pool_count = card.pools.len().max(1);
+            let pool_w = card_w / pool_count as f32;
+
+            let compact_card = pool_w < 320. || card_h < 220.;
+            let tall_card = pool_w >= 460. && card_h >= 380.;
+            let spacious_card = pool_w >= 460. && card_h >= 240.;
+            let show_local_clock = pool_w >= 340. && card_h >= 190.;
+            let show_footer = card_h >= 230.;
+
+            let card_pad_x = if compact_card {
+                14.
+            } else if tall_card {
+                28.
+            } else {
+                18.
+            };
+            let card_pad_y = if compact_card {
+                10.
+            } else if tall_card {
+                24.
+            } else {
+                13.
+            };
+            let card_title_sz = if compact_card {
+                16.
+            } else if tall_card {
+                28.
+            } else if spacious_card {
+                20.
+            } else {
+                18.
+            };
+            let tag_sz = if compact_card {
+                12.5
+            } else if tall_card {
+                18.
+            } else {
+                14.
+            };
+            let pool_title_sz = if compact_card {
+                13.5
+            } else if tall_card {
+                21.
+            } else if spacious_card {
+                15.5
+            } else {
+                14.5
+            };
+            let win_sz = if compact_card {
+                13.5
+            } else if tall_card {
+                21.
+            } else if spacious_card {
+                16.5
+            } else {
+                15.
+            };
+            let pct_sz = if compact_card {
+                15.
+            } else if tall_card {
+                32.
+            } else if spacious_card {
+                20.
+            } else {
+                17.
+            };
+            let reset_sz = if compact_card {
+                12.5
+            } else if tall_card {
+                19.
+            } else if spacious_card {
+                15.
+            } else {
+                13.5
+            };
+            let bar_h = if compact_card {
+                5.5
+            } else if tall_card {
+                12.
+            } else if spacious_card {
+                8.
+            } else {
+                6.5
+            };
+
+            let mut card_el = if stacked {
+                div().flex_1().min_h_0().w_full()
+            } else {
+                ai_flex_weighted(weight).h_full()
+            };
+            card_el = card_el
+                .overflow_hidden()
+                .px(c.px(card_pad_x))
+                .py(c.px(card_pad_y))
+                .rounded(c.px(16.))
+                .bg(rgb(0x1b1c20))
+                .border_1()
+                .border_color(rgba(0xffffff12))
+                .flex()
+                .flex_col()
+                .justify_between()
+                .gap(c.px(if compact_card {
+                    6.
+                } else if tall_card {
+                    18.
+                } else {
+                    8.
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .flex()
+                        .items_baseline()
+                        .justify_between()
+                        .gap(c.px(8.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(c.font(card_title_sz))
+                                .line_height(c.font(card_title_sz * 1.15))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf4f4f7))
+                                .child(card.title),
+                        )
+                        .when(!card.subtitle.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .truncate()
+                                    .text_size(c.font(tag_sz))
+                                    .line_height(c.font(tag_sz * 1.15))
+                                    .text_color(rgb(0x8e909c))
+                                    .child(card.subtitle.clone()),
+                            )
+                        }),
+                );
+
+            let pool_gap = card_pad_x;
+            let mut pools_inner = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_stretch()
+                .gap(c.px(pool_gap));
+
+            for (pi, pool) in card.pools.iter().enumerate() {
+                if pi > 0 {
+                    pools_inner = pools_inner.child(
+                        div()
+                            .flex_none()
+                            .w(px(1.))
+                            .bg(rgba(0xffffff12)),
+                    );
+                }
+
+                let mut pool_col = ai_flex_weighted(1.0)
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(c.px(if compact_card {
+                        6.
+                    } else if tall_card {
+                        26.
+                    } else {
+                        9.
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .truncate()
+                            .text_size(c.font(pool_title_sz))
+                            .line_height(c.font(pool_title_sz * 1.2))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xd4d4dc))
+                            .child(pool.name.clone()),
+                    );
+
+                for win in &pool.windows {
+                    let fill_frac = if win.disabled {
+                        0.0
+                    } else {
+                        (win.remaining_pct / 100.0).clamp(0.0, 1.0)
+                    };
+                    let countdown = ai_usage::fmt_countdown(win.resets_at, now_ts);
+                    let reset_text = if win.disabled {
+                        "Weekly limit hit".to_string()
+                    } else if countdown.is_empty() {
+                        String::new()
+                    } else if show_local_clock {
+                        let local = ai_usage::fmt_reset_local(win.resets_at, c.now);
+                        if local.is_empty() {
+                            format!("Resets in {countdown}")
+                        } else {
+                            format!("{countdown} · {local}")
+                        }
+                    } else {
+                        countdown
+                    };
+
+                    pool_col = pool_col.child(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(c.px(if compact_card {
+                                4.
+                            } else if tall_card {
+                                10.
+                            } else {
+                                5.
+                            }))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w_full()
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .gap(c.px(8.))
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .flex()
+                                            .items_baseline()
+                                            .gap(c.px(if tall_card { 12. } else { 7. }))
+                                            .child(
+                                                div()
+                                                    .text_size(c.font(win_sz))
+                                                    .line_height(c.font(pct_sz * 1.15))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(0xbcbdc6))
+                                                    .child(win.label.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(c.font(pct_sz))
+                                                    .line_height(c.font(pct_sz * 1.15))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ai_pct_color(win))
+                                                    .child(ai_pct_label(win)),
+                                            ),
+                                    )
+                                    .when(!reset_text.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(c.font(reset_sz))
+                                                .line_height(c.font(pct_sz * 1.15))
+                                                .text_color(rgb(0x9e9fa9))
+                                                .child(reset_text),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w_full()
+                                    .h(c.px(bar_h))
+                                    .rounded_full()
+                                    .overflow_hidden()
+                                    .bg(rgba(0xffffff14))
+                                    .when(fill_frac > 0.005, |d| {
+                                        d.child(
+                                            div()
+                                                .h_full()
+                                                .w(relative(fill_frac))
+                                                .rounded_full()
+                                                .bg(ai_bar_color(win)),
+                                        )
+                                    }),
+                            ),
+                    );
+                }
+
+                pools_inner = pools_inner.child(pool_col);
+            }
+
+            let pools_row = div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .child(pools_inner);
+
+            card_el = card_el.child(pools_row);
+
+            if show_footer {
+                let narrow_footer = card_w < 320.;
+                let (foot_text, foot_color) = if let Some(rc) = card.reset_credits {
+                    let label = if narrow_footer {
+                        match rc {
+                            0 => "Resets · None".to_string(),
+                            n => format!("Resets · {n} ready"),
+                        }
+                    } else {
+                        match rc {
+                            0 => "Usage resets · None available".to_string(),
+                            1 => "Usage resets · 1 available".to_string(),
+                            n => format!("Usage resets · {n} available"),
+                        }
+                    };
+                    (label, if rc > 0 { rgb(0x4ade80) } else { rgb(0x8e909c) })
+                } else {
+                    let soonest = card
+                        .pools
+                        .iter()
+                        .flat_map(|g| g.windows.iter())
+                        .filter(|w| !w.disabled)
+                        .filter_map(|w| w.resets_at)
+                        .min();
+                    let cd = ai_usage::fmt_countdown(soonest, now_ts);
+                    let loc = ai_usage::fmt_reset_local(soonest, c.now);
+                    let label = if narrow_footer {
+                        if !cd.is_empty() {
+                            format!("Next · {cd}")
+                        } else {
+                            "Active".to_string()
+                        }
+                    } else if !cd.is_empty() && !loc.is_empty() {
+                        format!("Next reset · {cd} ({loc})")
+                    } else if !cd.is_empty() {
+                        format!("Next reset · {cd}")
+                    } else {
+                        "Active quota window".to_string()
+                    };
+                    (label, rgb(0x8e909c))
+                };
+                let foot_sz = if tall_card { 18. } else { reset_sz };
+                card_el = card_el.child(
+                    div()
+                        .flex_none()
+                        .pt(c.px(if tall_card { 14. } else { 7. }))
+                        .border_t_1()
+                        .border_color(rgba(0xffffff0f))
+                        .truncate()
+                        .text_size(c.font(foot_sz))
+                        .line_height(c.font(foot_sz * 1.2))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(foot_color)
+                        .child(foot_text),
+                );
+            }
+
+            container = container.child(card_el);
+        }
+        container.into_any_element()
+    };
+
+    let root = div()
+        .id(SharedString::from(format!("ai-usage-{}", w.id)))
+        .size_full()
+        .p(c.px(pad))
+        .flex()
+        .flex_col()
+        .gap(c.px(gap))
+        .child(header)
+        .child(body);
+
+    if c.interactive {
+        root.cursor_pointer()
+            .on_click(|_, window, _| {
+                ai_usage::refresh_now();
+                window.refresh();
+            })
+            .into_any_element()
+    } else {
+        root.into_any_element()
+    }
 }
 
 fn standby(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {

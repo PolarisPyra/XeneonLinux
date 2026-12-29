@@ -29,16 +29,18 @@ pub enum Kind {
     StreamDeck,
     HomeAssistant,
     Standby,
+    AiUsage,
 }
 
 /// Widget catalog in iCUE's panel order.
-pub const CATALOG: [Kind; 18] = [
+pub const CATALOG: [Kind; 19] = [
     Kind::ImageVideo,
     Kind::Gallery,
     Kind::IFrame,
     Kind::LaunchApp,
     Kind::StreamDeck,
     Kind::HomeAssistant,
+    Kind::AiUsage,
     Kind::TwitchChat,
     Kind::YouTube,
     Kind::SensorChart,
@@ -74,6 +76,7 @@ impl Kind {
             Kind::StreamDeck => "Stream Deck",
             Kind::HomeAssistant => "Home Assistant",
             Kind::Standby => "Standby",
+            Kind::AiUsage => "AI Usage",
         }
     }
     pub fn info(self) -> &'static str {
@@ -102,6 +105,9 @@ impl Kind {
                 "Control lights, switches, scenes, scripts, and monitor live sensors from Home Assistant."
             }
             Kind::Standby => "Put the Xeneon Edge display into standby with a tap.",
+            Kind::AiUsage => {
+                "Live Antigravity and Codex usage windows, reset countdowns, and available usage resets."
+            }
         }
     }
     /// Whether the widget fills the whole Edge screen with no inset or rounded
@@ -112,6 +118,7 @@ impl Kind {
     pub fn default_size(self) -> Size {
         match self {
             Kind::StreamDeck => Size::L,
+            Kind::AiUsage => Size::W,
             Kind::Media
             | Kind::TwitchChat
             | Kind::VolumeControl
@@ -350,6 +357,13 @@ pub struct Settings {
     pub deck_rows: u8,
     pub deck_keys: Vec<DeckKey>,
     pub ha_tiles: Vec<HaTile>,
+    #[serde(default = "default_true")]
+    pub ai_show_antigravity: bool,
+    #[serde(default = "default_true")]
+    pub ai_show_codex: bool,
+}
+fn default_true() -> bool {
+    true
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -366,6 +380,8 @@ impl Default for Settings {
             deck_rows: 2,
             deck_keys: Vec::new(),
             ha_tiles: Vec::new(),
+            ai_show_antigravity: true,
+            ai_show_codex: true,
         }
     }
 }

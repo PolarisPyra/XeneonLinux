@@ -31,6 +31,7 @@ pub enum Icon {
     Lightbulb,
     Power,
     Layers,
+    AiUsage,
 }
 
 impl Icon {
@@ -63,6 +64,7 @@ impl Icon {
             Icon::Lightbulb => include_bytes!("../assets/icons/lightbulb.svg"),
             Icon::Power => include_bytes!("../assets/icons/power.svg"),
             Icon::Layers => include_bytes!("../assets/icons/layers.svg"),
+            Icon::AiUsage => include_bytes!("../assets/icons/ai-usage.svg"),
         }
     }
     /// Icon element at `size` pixels, tinted with `color`.
@@ -92,6 +94,7 @@ pub fn kind(kind: Kind) -> Icon {
         Kind::StreamDeck => Icon::StreamDeck,
         Kind::HomeAssistant => Icon::HomeAssistant,
         Kind::Standby => Icon::Power,
+        Kind::AiUsage => Icon::AiUsage,
     }
 }
 
