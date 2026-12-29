@@ -28,10 +28,11 @@ pub enum Kind {
     TwoSensors,
     StreamDeck,
     HomeAssistant,
+    Standby,
 }
 
 /// Widget catalog in iCUE's panel order.
-pub const CATALOG: [Kind; 17] = [
+pub const CATALOG: [Kind; 18] = [
     Kind::ImageVideo,
     Kind::Gallery,
     Kind::IFrame,
@@ -49,6 +50,7 @@ pub const CATALOG: [Kind; 17] = [
     Kind::FlipClock,
     Kind::AnalogClock,
     Kind::TwoSensors,
+    Kind::Standby,
 ];
 
 impl Kind {
@@ -71,6 +73,7 @@ impl Kind {
             Kind::TwoSensors => "2 Sensors",
             Kind::StreamDeck => "Stream Deck",
             Kind::HomeAssistant => "Home Assistant",
+            Kind::Standby => "Standby",
         }
     }
     pub fn info(self) -> &'static str {
@@ -98,6 +101,7 @@ impl Kind {
             Kind::HomeAssistant => {
                 "Control lights, switches, scenes, scripts, and monitor live sensors from Home Assistant."
             }
+            Kind::Standby => "Put the Xeneon Edge display into standby with a tap.",
         }
     }
     /// Whether the widget fills the whole Edge screen with no inset or rounded
@@ -124,17 +128,21 @@ pub enum Size {
     #[default]
     S,
     M,
+    W,
     L,
+    XW,
     XL,
 }
-pub const SIZES: [Size; 4] = [Size::S, Size::M, Size::L, Size::XL];
+pub const SIZES: [Size; 6] = [Size::S, Size::M, Size::W, Size::L, Size::XW, Size::XL];
 impl Size {
     pub fn name(self) -> &'static str {
         match self {
-            Size::S => "S",
-            Size::M => "M",
-            Size::L => "L",
-            Size::XL => "XL",
+            Size::S => "1×1",
+            Size::M => "1×2",
+            Size::W => "2×1",
+            Size::L => "2×2",
+            Size::XW => "3×1",
+            Size::XL => "3×2",
         }
     }
     /// Footprint in landscape cells (columns, rows).
@@ -142,9 +150,15 @@ impl Size {
         match self {
             Size::S => (1, 1),
             Size::M => (1, 2),
+            Size::W => (2, 1),
             Size::L => (2, 2),
+            Size::XW => (3, 1),
             Size::XL => (3, 2),
         }
+    }
+    pub fn area(self) -> usize {
+        let (w, h) = self.cells();
+        w * h
     }
 }
 
@@ -455,6 +469,69 @@ pub fn cells(slot: usize, size: Size) -> Option<Vec<usize>> {
     Some(v)
 }
 
+/// How an existing widget on a page adapts when another widget is placed, moved,
+/// or resized into part of its footprint.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlapAction {
+    /// Shrink or relocate the existing widget so it stays on the page.
+    Resize {
+        id: u64,
+        new_slot: usize,
+        new_size: Size,
+    },
+    /// Swap an existing widget into the moving widget's former footprint.
+    Swap { id: u64, new_slot: usize },
+    /// Completely covered with no remaining space inside its footprint.
+    Replace { id: u64 },
+}
+
+/// Planned placement result for dropping, moving, or resizing a widget.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlacementPlan {
+    pub slot: usize,
+    pub size: Size,
+    pub changes: Vec<OverlapAction>,
+}
+
+impl PlacementPlan {
+    pub fn has_replacements(&self) -> bool {
+        self.changes
+            .iter()
+            .any(|c| matches!(c, OverlapAction::Replace { .. }))
+    }
+}
+
+/// Sizes ordered from largest area to smallest, preferring wide horizontal
+/// strips (`2×1`) over narrow columns (`1×2`) when shrinking a `2×2` widget.
+const FIT_ORDER: [Size; 6] = [
+    Size::XL,
+    Size::L,
+    Size::XW,
+    Size::W,
+    Size::M,
+    Size::S,
+];
+
+/// Largest valid `(slot, size)` rectangle completely contained inside `allowed`.
+fn largest_fit_in(allowed: &[usize]) -> Option<(usize, Size)> {
+    if allowed.is_empty() {
+        return None;
+    }
+    for size in FIT_ORDER {
+        if size.area() > allowed.len() {
+            continue;
+        }
+        for slot in 0..SLOTS {
+            if let Some(cs) = cells(slot, size)
+                && cs.iter().all(|c| allowed.contains(c))
+            {
+                return Some((slot, size));
+            }
+        }
+    }
+    None
+}
+
 impl Page {
     /// Whether a widget could occupy `slot` at `size`, ignoring the widget with id `except`.
     pub fn fits(&self, slot: usize, size: Size, except: Option<u64>) -> bool {
@@ -471,6 +548,10 @@ impl Page {
                     .all(|c| !want.contains(c))
             })
     }
+    /// Whether raw cell `cell` is currently unoccupied (ignoring `except`).
+    pub fn cell_free(&self, cell: usize, except: Option<u64>) -> bool {
+        cell < SLOTS && self.fits(cell, Size::S, except)
+    }
     /// Anchor nearest to `slot` for a widget of `size`, clamped into the grid.
     pub fn clamp_slot(slot: usize, size: Size) -> usize {
         let (w, h) = size.cells();
@@ -486,43 +567,218 @@ impl Page {
             .chain(0..SLOTS)
             .find(|s| self.fits(*s, size, except))
     }
+    /// Plan occupying `(slot, size)` while automatically shrinking any partially
+    /// covered existing widgets into their remaining cells and only replacing
+    /// widgets that are 100% covered.
+    pub fn plan_footprint(
+        &self,
+        slot: usize,
+        size: Size,
+        except: Option<u64>,
+    ) -> Option<PlacementPlan> {
+        let want = cells(slot, size)?;
+        let mut changes = Vec::new();
+        for w in &self.widgets {
+            if Some(w.id) == except {
+                continue;
+            }
+            let covered = cells(w.slot, w.size).unwrap_or_default();
+            if !covered.iter().any(|c| want.contains(c)) {
+                continue;
+            }
+            let remaining: Vec<usize> = covered
+                .into_iter()
+                .filter(|c| !want.contains(c))
+                .collect();
+            if let Some((new_slot, new_size)) = largest_fit_in(&remaining) {
+                changes.push(OverlapAction::Resize {
+                    id: w.id,
+                    new_slot,
+                    new_size,
+                });
+            } else {
+                changes.push(OverlapAction::Replace { id: w.id });
+            }
+        }
+        Some(PlacementPlan {
+            slot,
+            size,
+            changes,
+        })
+    }
+    /// Plan dropping a new catalog widget onto `raw_slot`.
+    /// - If `raw_slot` is empty, tries `preferred` first, then the largest
+    ///   smaller size that fits cleanly around `raw_slot` without disturbing
+    ///   existing widgets.
+    /// - Otherwise places at `clamp_slot(raw_slot, preferred)` and resizes any
+    ///   partially covered existing widgets into their remaining cells.
+    pub fn plan_place_new(&self, raw_slot: usize, preferred: Size) -> Option<PlacementPlan> {
+        if raw_slot >= SLOTS {
+            return None;
+        }
+        if self.cell_free(raw_slot, None) {
+            let clamped = Self::clamp_slot(raw_slot, preferred);
+            if self.fits(clamped, preferred, None) {
+                return Some(PlacementPlan {
+                    slot: clamped,
+                    size: preferred,
+                    changes: Vec::new(),
+                });
+            }
+            for size in FIT_ORDER {
+                if size.area() > preferred.area() {
+                    continue;
+                }
+                let try_anchor = Self::clamp_slot(raw_slot, size);
+                for anchor in std::iter::once(try_anchor).chain(0..SLOTS) {
+                    if let Some(cs) = cells(anchor, size)
+                        && cs.contains(&raw_slot)
+                        && self.fits(anchor, size, None)
+                    {
+                        return Some(PlacementPlan {
+                            slot: anchor,
+                            size,
+                            changes: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        let anchor = Self::clamp_slot(raw_slot, preferred);
+        self.plan_footprint(anchor, preferred, None)
+    }
+    /// Plan moving existing widget `id` to `raw_slot`. Never deletes another
+    /// widget: moves cleanly into free space, shrinks larger neighbors to make
+    /// room, or swaps with a single blocking widget that fits in `id`'s old spot.
+    pub fn plan_move(&self, id: u64, raw_slot: usize) -> Option<PlacementPlan> {
+        let w = self.widgets.iter().find(|w| w.id == id)?;
+        if raw_slot >= SLOTS {
+            return None;
+        }
+        let anchor = Self::clamp_slot(raw_slot, w.size);
+        if anchor == w.slot {
+            return Some(PlacementPlan {
+                slot: anchor,
+                size: w.size,
+                changes: Vec::new(),
+            });
+        }
+        let plan = self.plan_footprint(anchor, w.size, Some(id))?;
+        if !plan.has_replacements() {
+            return Some(plan);
+        }
+        // If exactly one widget was fully covered, allow swapping when it fits
+        // cleanly into the moving widget's former footprint.
+        if plan.changes.len() == 1
+            && let OverlapAction::Replace { id: other_id } = plan.changes[0]
+            && let Some(other) = self.widgets.iter().find(|x| x.id == other_id)
+            && let Some(want) = cells(anchor, w.size)
+        {
+            let try_swap = Self::clamp_slot(w.slot, other.size);
+            if let Some(swap_cells) = cells(try_swap, other.size) {
+                let clear_of_want = swap_cells.iter().all(|c| !want.contains(c));
+                let clear_of_rest = self
+                    .widgets
+                    .iter()
+                    .filter(|x| x.id != id && x.id != other_id)
+                    .all(|x| {
+                        cells(x.slot, x.size)
+                            .unwrap_or_default()
+                            .iter()
+                            .all(|c| !swap_cells.contains(c))
+                    });
+                if clear_of_want && clear_of_rest {
+                    return Some(PlacementPlan {
+                        slot: anchor,
+                        size: w.size,
+                        changes: vec![OverlapAction::Swap {
+                            id: other_id,
+                            new_slot: try_swap,
+                        }],
+                    });
+                }
+            }
+        }
+        None
+    }
+    /// Apply the overlap adjustments from a `PlacementPlan`, returning
+    /// `(resized_count, replaced_count)`.
+    fn apply_changes(&mut self, changes: &[OverlapAction]) -> (usize, usize) {
+        let mut resized = 0;
+        let mut replaced = 0;
+        let mut to_remove = Vec::new();
+        for &change in changes {
+            match change {
+                OverlapAction::Resize {
+                    id,
+                    new_slot,
+                    new_size,
+                } => {
+                    if let Some(w) = self.widgets.iter_mut().find(|w| w.id == id) {
+                        w.slot = new_slot;
+                        w.size = new_size;
+                        resized += 1;
+                    }
+                }
+                OverlapAction::Swap { id, new_slot } => {
+                    if let Some(w) = self.widgets.iter_mut().find(|w| w.id == id) {
+                        w.slot = new_slot;
+                        resized += 1;
+                    }
+                }
+                OverlapAction::Replace { id } => {
+                    to_remove.push(id);
+                    replaced += 1;
+                }
+            }
+        }
+        if !to_remove.is_empty() {
+            self.widgets.retain(|w| !to_remove.contains(&w.id));
+        }
+        (resized, replaced)
+    }
 }
 
 impl Layout {
-    pub fn add(&mut self, page: usize, slot: usize, kind: Kind) -> Option<u64> {
-        let p = self.pages.get_mut(page)?;
-        let size = [kind.default_size(), Size::S]
-            .into_iter()
-            .find(|s| p.fits(slot, *s, None))?;
+    /// Place a new widget at `raw_slot`, automatically fitting into empty space
+    /// or shrinking partially covered neighbors instead of deleting them.
+    /// Returns `(new_id, resized_neighbors, replaced_neighbors)`.
+    pub fn place_smart(
+        &mut self,
+        page: usize,
+        raw_slot: usize,
+        kind: Kind,
+    ) -> Option<(u64, usize, usize)> {
+        let plan = self
+            .pages
+            .get(page)?
+            .plan_place_new(raw_slot, kind.default_size())?;
+        let (resized, replaced) = self.pages[page].apply_changes(&plan.changes);
         let id = self.next_id.max(1);
         self.next_id = id + 1;
-        p.widgets.push(Widget {
+        self.pages[page].widgets.push(Widget {
             id,
             kind,
-            size,
-            slot,
+            size: plan.size,
+            slot: plan.slot,
             settings: Settings::default(),
         });
-        Some(id)
+        Some((id, resized, replaced))
     }
-    /// Add a widget at `slot` in its kind's default size, removing any widgets
-    /// already covering that space. Returns the new widget's id and how many
-    /// existing widgets were replaced.
-    pub fn place_replacing(&mut self, page: usize, slot: usize, kind: Kind) -> Option<(u64, usize)> {
-        let want = cells(slot, kind.default_size())?;
-        let replaced = {
-            let p = self.pages.get_mut(page)?;
-            let before = p.widgets.len();
-            p.widgets.retain(|w| {
-                cells(w.slot, w.size)
-                    .unwrap_or_default()
-                    .iter()
-                    .all(|c| !want.contains(c))
-            });
-            before - p.widgets.len()
-        };
-        let id = self.add(page, slot, kind)?;
-        Some((id, replaced))
+    /// Move widget `id` on `page` using `plan_move` (shrinks neighbors or swaps
+    /// when needed, never deletes another widget). Returns how many neighboring
+    /// widgets were adjusted.
+    pub fn move_smart(&mut self, page: usize, id: u64, raw_slot: usize) -> Option<usize> {
+        let plan = self.pages.get(page)?.plan_move(id, raw_slot)?;
+        let current = self.pages[page].widgets.iter().find(|w| w.id == id)?;
+        if current.slot == plan.slot && plan.changes.is_empty() {
+            return None;
+        }
+        let (adjusted, _) = self.pages[page].apply_changes(&plan.changes);
+        if let Some(w) = self.pages[page].widgets.iter_mut().find(|w| w.id == id) {
+            w.slot = plan.slot;
+        }
+        Some(adjusted)
     }
     pub fn find(&self, id: u64) -> Option<(usize, usize)> {
         self.pages
@@ -538,16 +794,29 @@ impl Layout {
         let Some((pi, wi)) = self.find(id) else {
             return false;
         };
-        let page = &self.pages[pi];
-        match page.anchor_for(page.widgets[wi].slot, size, Some(id)) {
-            Some(slot) => {
-                let w = &mut self.pages[pi].widgets[wi];
-                w.slot = slot;
-                w.size = size;
-                true
-            }
-            None => false,
+        let current_slot = self.pages[pi].widgets[wi].slot;
+        if let Some(slot) = self.pages[pi].anchor_for(current_slot, size, Some(id)) {
+            let w = &mut self.pages[pi].widgets[wi];
+            w.slot = slot;
+            w.size = size;
+            return true;
         }
+        // If no completely free spot fits, check whether overlapping neighbors
+        // can cleanly shrink into their remaining cells without deleting any.
+        let preferred = Page::clamp_slot(current_slot, size);
+        let plan = std::iter::once(preferred)
+            .chain(0..SLOTS)
+            .filter_map(|anchor| self.pages[pi].plan_footprint(anchor, size, Some(id)))
+            .find(|p| !p.has_replacements());
+        if let Some(plan) = plan {
+            self.pages[pi].apply_changes(&plan.changes);
+            if let Some(w) = self.pages[pi].widgets.iter_mut().find(|w| w.id == id) {
+                w.slot = plan.slot;
+                w.size = plan.size;
+            }
+            return true;
+        }
+        false
     }
     pub fn remove(&mut self, id: u64) {
         for p in &mut self.pages {

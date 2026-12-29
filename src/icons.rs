@@ -91,6 +91,7 @@ pub fn kind(kind: Kind) -> Icon {
         Kind::TwoSensors => Icon::Gauge,
         Kind::StreamDeck => Icon::StreamDeck,
         Kind::HomeAssistant => Icon::HomeAssistant,
+        Kind::Standby => Icon::Power,
     }
 }
 

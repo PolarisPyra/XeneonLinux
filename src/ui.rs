@@ -159,7 +159,7 @@ fn spinner(size_px: f32, color: Rgba, track: Rgba) -> Div {
     )
 }
 
-/// Primary CTA button: the ONLY control that carries the subtle beveled treatment.
+/// Flat primary CTA button.
 #[allow(clippy::too_many_arguments)]
 fn primary_btn(
     t: &Tokens,
@@ -174,7 +174,6 @@ fn primary_btn(
     let hover_bg = t.accent_hover;
     let active_bg = t.accent_pressed;
     let ink = t.accent_ink;
-    let shadows = t.primary_cta_shadows();
     div()
         .id(id)
         .flex_none()
@@ -190,7 +189,6 @@ fn primary_btn(
         .text_color(ink)
         .text_size(px(13.))
         .font_weight(FontWeight::SEMIBOLD)
-        .shadow(shadows)
         .when(disabled || loading, |d| d.opacity(0.45))
         .when(!disabled && !loading, |d| {
             d.cursor_pointer()
@@ -252,7 +250,7 @@ fn sec_btn(
         }))
 }
 
-/// Subtle destructive button: calm at rest, tinted danger on hover.
+/// Calm destructive button: neutral at rest, solid standard crimson fill on hover.
 fn danger_btn(
     t: &Tokens,
     id: impl Into<ElementId>,
@@ -261,8 +259,9 @@ fn danger_btn(
     cx: &mut Context<Panel>,
     f: impl Fn(&mut Panel, &mut Window) + 'static,
 ) -> Stateful<Div> {
-    let danger_bg = t.danger_soft;
-    let danger_fg = t.danger;
+    let hover_bg = t.danger;
+    let pressed_bg = t.danger_pressed;
+    let hover_ink = t.danger_ink;
     div()
         .id(id)
         .flex_none()
@@ -279,7 +278,12 @@ fn danger_btn(
         .text_size(px(if compact { 12. } else { 13. }))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(move |h| h.bg(danger_bg).text_color(danger_fg).border_color(danger_fg))
+        .hover(move |h| h.bg(hover_bg).border_color(hover_bg).text_color(hover_ink))
+        .active(move |a| {
+            a.bg(pressed_bg)
+                .border_color(pressed_bg)
+                .text_color(hover_ink)
+        })
         .child(text.into())
         .on_click(cx.listener(move |s, _, w, cx| {
             f(s, w);
@@ -482,7 +486,11 @@ fn swatch(
         .rounded(px(R_SM))
         .bg(rgb(color))
         .border_2()
-        .border_color(if selected { t.accent } else { t.border_strong })
+        .border_color(if selected {
+            t.text_primary
+        } else {
+            t.border_strong
+        })
         .cursor_pointer()
         .on_click(cx.listener(move |s, _, _, cx| {
             f(s);
@@ -1008,7 +1016,11 @@ impl Panel {
             .rounded(px(R_MD))
             .bg(t.surface_recessed)
             .border_1()
-            .border_color(if active { t.accent_ring } else { t.border_strong })
+            .border_color(if active {
+                t.border_focus
+            } else {
+                t.border_strong
+            })
             .when(!active, move |d| d.hover(move |h| h.border_color(hover_border)))
             .text_size(px(13.))
             .cursor_text()
@@ -1077,13 +1089,13 @@ impl Panel {
                     .px_2()
                     .rounded(px(R_LG))
                     .bg(if placing {
-                        t.selected
+                        t.active_tint
                     } else {
                         t.surface_elevated
                     })
                     .border_1()
                     .border_color(if placing {
-                        t.accent_ring
+                        t.border_strong
                     } else {
                         t.border_card
                     })
@@ -1498,7 +1510,11 @@ impl Panel {
         }
         if matches!(
             kind,
-            Kind::Media | Kind::VolumeControl | Kind::VolumeFaders | Kind::Notifications
+            Kind::Media
+                | Kind::VolumeControl
+                | Kind::VolumeFaders
+                | Kind::Notifications
+                | Kind::Standby
         ) {
             c = c.child(meta(t, kind.info()));
         }
@@ -1568,21 +1584,24 @@ impl Panel {
         let (kind, size, slot) = (w.kind, w.size, w.slot);
         let mut sizes = seg_tray(t);
         for s in SIZES {
-            sizes = sizes.child(seg_pill(
-                t,
-                format!("size-{id}-{}", s as usize),
-                s.name(),
-                size == s,
-                cx,
-                move |st, _| {
-                    if st.layout.resize(id, s) {
-                        st.save();
-                        st.sync_edge();
-                    } else {
-                        st.msg = "No room for that size on this page".into();
-                    }
-                },
-            ));
+            sizes = sizes.child(
+                seg_pill(
+                    t,
+                    format!("size-{id}-{}", s as usize),
+                    s.name(),
+                    size == s,
+                    cx,
+                    move |st, _| {
+                        if st.layout.resize(id, s) {
+                            st.save();
+                            st.sync_edge();
+                        } else {
+                            st.msg = "No room for that size on this page".into();
+                        }
+                    },
+                )
+                .px_2p5(),
+            );
         }
         let header = row()
             .flex_none()
@@ -1885,8 +1904,8 @@ impl Panel {
                         .top(relative(y))
                         .w(relative(fw))
                         .h(relative(fh))
-                        .when(selected, |d| d.border_2().border_color(t.accent))
-                        .when(dragging, |d| d.bg(t.accent_soft))
+                        .when(selected, |d| d.border_2().border_color(rgba(0xffffffcc)))
+                        .when(dragging, |d| d.bg(rgba(0xffffff14)))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1898,18 +1917,9 @@ impl Panel {
                         ),
                 );
             }
-            if let Some(id) = self.moving
-                && let Some(w) = p.widgets.iter().find(|w| w.id == id)
-            {
-                let mut anchors: Vec<usize> = (0..widgets::SLOTS)
-                    .map(|slot| widgets::Page::clamp_slot(slot, w.size))
-                    .filter(|a| p.fits(*a, w.size, Some(id)))
-                    .collect();
-                anchors.sort_unstable();
-                anchors.dedup();
-                for anchor in anchors {
-                    let (x, y, fw, fh) = render::rect(anchor, w.size, l.portrait);
-                    let target = self.move_target == Some(anchor);
+            if self.moving.is_some() || self.placing.is_some() {
+                for cell in 0..widgets::SLOTS {
+                    let (x, y, fw, fh) = render::rect(cell, widgets::Size::S, l.portrait);
                     screen = screen.child(
                         div()
                             .absolute()
@@ -1917,88 +1927,154 @@ impl Panel {
                             .top(relative(y))
                             .w(relative(fw))
                             .h(relative(fh))
-                            .when(target, |d| {
-                                d.border_2().border_color(t.accent).bg(t.accent_selection)
-                            })
-                            .when(!target, |d| {
-                                d.border_1().border_color(t.accent_ring).bg(t.accent_soft)
-                            }),
+                            .border_1()
+                            .border_color(rgba(0xffffff1a)),
                     );
                 }
             }
-            if let Some(kind) = self.placing {
-                let size = kind.default_size();
-                let mut anchors: Vec<usize> = (0..widgets::SLOTS)
-                    .map(|slot| widgets::Page::clamp_slot(slot, size))
-                    .collect();
-                anchors.sort_unstable();
-                anchors.dedup();
-                for anchor in anchors {
-                    let (x, y, fw, fh) = render::rect(anchor, size, l.portrait);
-                    let target = self.place_target == Some(anchor);
-                    screen = screen.child(
-                        div()
-                            .absolute()
-                            .left(relative(x))
-                            .top(relative(y))
-                            .w(relative(fw))
-                            .h(relative(fh))
-                            .when(target, |d| {
-                                d.border_2().border_color(t.accent).bg(t.accent_selection)
-                            })
-                            .when(!target, |d| {
-                                d.border_1().border_color(t.accent_ring).bg(t.accent_soft)
-                            }),
-                    );
-                }
-                if let Some(target) = self.place_target
-                    && let Some(want) = widgets::cells(target, size)
-                {
-                    for widget in &p.widgets {
-                        let covered = widgets::cells(widget.slot, widget.size)
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|c| want.contains(c));
-                        if !covered {
-                            continue;
+            let active_plan = if let Some(id) = self.moving {
+                self.move_target.and_then(|raw| p.plan_move(id, raw))
+            } else if let Some(kind) = self.placing {
+                self.place_target
+                    .and_then(|raw| p.plan_place_new(raw, kind.default_size()))
+            } else {
+                None
+            };
+            if let Some(plan) = active_plan {
+                let stationary = self
+                    .moving
+                    .and_then(|id| p.widgets.iter().find(|w| w.id == id))
+                    .is_some_and(|w| w.slot == plan.slot && plan.changes.is_empty());
+                for &change in &plan.changes {
+                    match change {
+                        widgets::OverlapAction::Resize {
+                            new_slot, new_size, ..
+                        } => {
+                            let (x, y, fw, fh) = render::rect(new_slot, new_size, l.portrait);
+                            screen = screen.child(
+                                div()
+                                    .absolute()
+                                    .left(relative(x))
+                                    .top(relative(y))
+                                    .w(relative(fw))
+                                    .h(relative(fh))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff2e))
+                                    .bg(rgba(0x0d1018d4))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(t.info)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(0xffffff))
+                                            .child(format!("Resize → {}", new_size.name())),
+                                    ),
+                            );
                         }
-                        let (x, y, fw, fh) = render::rect(widget.slot, widget.size, l.portrait);
-                        screen = screen.child(
-                            div()
-                                .absolute()
-                                .left(relative(x))
-                                .top(relative(y))
-                                .w(relative(fw))
-                                .h(relative(fh))
-                                .border_2()
-                                .border_color(t.danger)
-                                .bg(rgba(0x1f0c0cd9))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
+                        widgets::OverlapAction::Swap { id, new_slot } => {
+                            if let Some(other) = p.widgets.iter().find(|w| w.id == id) {
+                                let (x, y, fw, fh) =
+                                    render::rect(new_slot, other.size, l.portrait);
+                                screen = screen.child(
                                     div()
-                                        .px_2p5()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(t.danger)
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xffffff))
-                                        .child("Replace"),
-                                ),
-                        );
+                                        .absolute()
+                                        .left(relative(x))
+                                        .top(relative(y))
+                                        .w(relative(fw))
+                                        .h(relative(fh))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff2e))
+                                        .bg(rgba(0x0d1018d4))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(t.info)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .child("Swap"),
+                                        ),
+                                );
+                            }
+                        }
+                        widgets::OverlapAction::Replace { id } => {
+                            if let Some(other) = p.widgets.iter().find(|w| w.id == id) {
+                                let (x, y, fw, fh) =
+                                    render::rect(other.slot, other.size, l.portrait);
+                                screen = screen.child(
+                                    div()
+                                        .absolute()
+                                        .left(relative(x))
+                                        .top(relative(y))
+                                        .w(relative(fw))
+                                        .h(relative(fh))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff2e))
+                                        .bg(rgba(0x140d0ed8))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            div()
+                                                .px_2p5()
+                                                .py_0p5()
+                                                .rounded_full()
+                                                .bg(t.danger)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(0xffffff))
+                                                .child("Replace"),
+                                        ),
+                                );
+                            }
+                        }
                     }
                 }
+                let (x, y, fw, fh) = render::rect(plan.slot, plan.size, l.portrait);
+                screen = screen.child(
+                    div()
+                        .absolute()
+                        .left(relative(x))
+                        .top(relative(y))
+                        .w(relative(fw))
+                        .h(relative(fh))
+                        .border_1()
+                        .border_color(rgba(0xffffff66))
+                        .bg(rgba(0xffffff22))
+                        .when(!stationary, |d| {
+                            d.flex().items_center().justify_center().child(
+                                div()
+                                    .px_2p5()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(rgb(0xf4f4f6))
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0x0a0a0c))
+                                    .child(plan.size.name()),
+                            )
+                        }),
+                );
             }
         }
 
         let hint = if self.drag_page_moved {
             "Drop between page tabs to reorder. Press Escape to cancel."
         } else if self.moving.is_some() {
-            "Drop on a highlighted slot to move."
+            "Drop on the grid to move. Larger neighbors resize automatically to fit."
         } else if self.placing.is_some() {
-            "Drop on the preview to place. Occupied slots will be replaced."
+            "Drop on the grid to place. Neighbors resize to fit, or get replaced if fully covered."
         } else if l.pages.len() > 1 {
             "Click a widget to configure it, drag widgets to rearrange, or drag page tabs to reorder."
         } else {
@@ -2223,7 +2299,11 @@ impl Panel {
                         .rounded(px(key_r))
                         .bg(rgb(bg_hex))
                         .border_2()
-                        .border_color(if is_sel { t.accent } else { rgb(0x282830) })
+                        .border_color(if is_sel {
+                            rgba(0xffffffcc)
+                        } else {
+                            rgb(0x282830)
+                        })
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -2748,6 +2828,23 @@ impl Panel {
             return div();
         };
         let tiles = w.settings.ha_tiles.clone();
+        let tile_count = tiles.len();
+        {
+            let mut b = self.ha_tile_bounds.borrow_mut();
+            if b.len() != tile_count {
+                b.resize(tile_count, Bounds::default());
+            }
+        }
+        let drag_from = match self.drag_ha_tile {
+            Some((wid, from)) if wid == id && self.drag_ha_moved => Some(from),
+            _ => None,
+        };
+        let valid_gap = drag_from.and_then(|from| {
+            self.drag_ha_gap.and_then(|g| {
+                widgets::Layout::gap_to_target(from, g, tile_count).map(|_| g)
+            })
+        });
+        let bar_color = t.text_primary;
 
         let mut left_list = colx().gap_2();
         if tiles.is_empty() {
@@ -2817,64 +2914,160 @@ impl Panel {
             if i > 0 {
                 left_list = left_list.child(hairline(t));
             }
+            let is_dragged = drag_from == Some(i);
+            let show_top_bar = valid_gap == Some(i);
+            let show_bot_bar = i + 1 == tile_count && valid_gap == Some(tile_count);
+            let bounds_ref = self.ha_tile_bounds.clone();
+
+            let mut drag_handle = row()
+                .id(("hadrag", id * 1024 + i as u64))
+                .flex_1()
+                .min_w_0()
+                .gap_2p5()
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(30.))
+                        .rounded_full()
+                        .bg(t.accent_container)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::ha_entity(
+                            live.as_ref(),
+                            15.,
+                            if is_colored {
+                                rgb(accent)
+                            } else {
+                                t.text_muted
+                            },
+                        )),
+                )
+                .child(
+                    colx()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(t.text_primary)
+                                .child(title),
+                        )
+                        .child(muted(t, sub).truncate()),
+                );
+            if tile_count > 1 {
+                drag_handle = drag_handle.cursor_grab().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |s, e: &MouseDownEvent, _, _| {
+                        s.drag_ha_tile = Some((id, i));
+                        s.drag_ha_origin = e.position;
+                        s.drag_ha_cursor = e.position;
+                        s.drag_ha_moved = false;
+                        s.drag_ha_gap = None;
+                    }),
+                );
+            }
+
+            let mut actions = row().flex_none().gap_1p5();
+            if tile_count > 1 {
+                actions = actions
+                    .child(
+                        sec_btn(
+                            t,
+                            format!("haup-{id}-{i}"),
+                            "↑",
+                            true,
+                            i == 0,
+                            cx,
+                            move |st, _| {
+                                if i > 0 {
+                                    st.move_ha_tile(id, i, i - 1);
+                                }
+                            },
+                        )
+                        .w(px(COMPACT_H))
+                        .px_0(),
+                    )
+                    .child(
+                        sec_btn(
+                            t,
+                            format!("hadn-{id}-{i}"),
+                            "↓",
+                            true,
+                            i + 1 >= tile_count,
+                            cx,
+                            move |st, _| {
+                                st.move_ha_tile(id, i, i + 1);
+                            },
+                        )
+                        .w(px(COMPACT_H))
+                        .px_0(),
+                    );
+            }
+            actions = actions.child(danger_btn(
+                t,
+                format!("rmha-{id}-{i}"),
+                "Remove",
+                true,
+                cx,
+                move |st, _| {
+                    if let Some(w) = st.layout.widget_mut(id)
+                        && i < w.settings.ha_tiles.len()
+                    {
+                        w.settings.ha_tiles.remove(i);
+                    }
+                    st.clear_ha_drag();
+                    st.save();
+                    st.sync_edge();
+                },
+            ));
+
             left_list = left_list.child(
                 colx()
+                    .relative()
                     .gap_2()
                     .py_1p5()
+                    .when(is_dragged, |d| d.opacity(0.38))
                     .child(
-                        row()
-                            .gap_2p5()
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(30.))
-                                    .rounded_full()
-                                    .bg(t.accent_container)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(icons::ha_entity(
-                                        live.as_ref(),
-                                        15.,
-                                        if is_colored {
-                                            rgb(accent)
-                                        } else {
-                                            t.text_muted
-                                        },
-                                    )),
-                            )
-                            .child(
-                                colx()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(13.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.text_primary)
-                                            .child(title),
-                                    )
-                                    .child(muted(t, sub).truncate()),
-                            )
-                            .child(danger_btn(
-                                t,
-                                format!("rmha-{id}-{i}"),
-                                "Remove",
-                                true,
-                                cx,
-                                move |st, _| {
-                                    if let Some(w) = st.layout.widget_mut(id)
-                                        && i < w.settings.ha_tiles.len()
-                                    {
-                                        w.settings.ha_tiles.remove(i);
-                                    }
-                                    st.save();
-                                    st.sync_edge();
-                                },
-                            )),
+                        canvas(
+                            move |b, _, _| {
+                                if let Some(slot) = bounds_ref.borrow_mut().get_mut(i) {
+                                    *slot = b;
+                                }
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
                     )
+                    .when(show_top_bar, move |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .top(px(-5.))
+                                .h(px(2.))
+                                .rounded_full()
+                                .bg(bar_color),
+                        )
+                    })
+                    .when(show_bot_bar, move |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom(px(-5.))
+                                .h(px(2.))
+                                .rounded_full()
+                                .bg(bar_color),
+                        )
+                    })
+                    .child(row().gap_2().child(drag_handle).child(actions))
                     .child(div().pl(px(40.)).child(color_row)),
             );
         }
@@ -2890,8 +3083,41 @@ impl Panel {
                 row()
                     .flex_none()
                     .justify_between()
-                    .child(section_title(t, "Assigned entities"))
-                    .child(num_text(t.text_muted, format!("{}", tiles.len())).text_size(px(12.))),
+                    .child(
+                        row()
+                            .gap_2()
+                            .child(section_title(t, "Assigned entities"))
+                            .child(
+                                num_text(t.text_muted, format!("{tile_count}")).text_size(px(12.)),
+                            ),
+                    )
+                    .when(tile_count > 1, |d| {
+                        d.child(sec_btn(
+                            t,
+                            format!("ha-sort-{id}"),
+                            "Sort A-Z",
+                            true,
+                            false,
+                            cx,
+                            move |st, _| {
+                                if let Some(w) = st.layout.widget_mut(id) {
+                                    w.settings.ha_tiles.sort_by_cached_key(|tile| {
+                                        let primary = if !tile.label.trim().is_empty() {
+                                            tile.label.trim().to_lowercase()
+                                        } else if let Some(e) = ha::entity(&tile.entity_id) {
+                                            e.tile_name().to_lowercase()
+                                        } else {
+                                            tile.entity_id.to_lowercase()
+                                        };
+                                        (primary, tile.entity_id.to_lowercase())
+                                    });
+                                }
+                                st.clear_ha_drag();
+                                st.save();
+                                st.sync_edge();
+                            },
+                        ))
+                    }),
             )
             .child(
                 div()
@@ -3146,54 +3372,6 @@ impl Panel {
     }
 
     fn home_assistant_tab(&self, t: &Tokens, cx: &mut Context<Self>) -> Div {
-        let status = ha::status();
-        let is_busy_conn = self.ha_testing || matches!(status, ha::HaStatus::Connecting);
-        let (dot_color, badge_bg, status_label) = if self.ha_testing {
-            (t.warning, t.warning_soft, "Testing connection…".into())
-        } else {
-            match &status {
-                ha::HaStatus::Connected(n) => {
-                    (t.success, t.success_soft, format!("Connected · {n} entities"))
-                }
-                ha::HaStatus::Connecting => (t.warning, t.warning_soft, "Connecting…".into()),
-                ha::HaStatus::Error(e) => (t.danger, t.danger_soft, e.clone()),
-                ha::HaStatus::Unconfigured => (t.text_muted, t.selected, "Not configured".into()),
-            }
-        };
-
-        let status_indicator: AnyElement = if is_busy_conn {
-            spinner(12., t.warning, t.border_strong).into_any_element()
-        } else {
-            div()
-                .size(px(8.))
-                .rounded_full()
-                .bg(dot_color)
-                .into_any_element()
-        };
-
-        let status_pill = row()
-            .gap_2()
-            .px_2p5()
-            .h(px(26.))
-            .rounded_full()
-            .bg(badge_bg)
-            .border_1()
-            .border_color(t.border_subtle)
-            .child(status_indicator)
-            .child(
-                num_text(
-                    if matches!(status, ha::HaStatus::Error(_)) && !self.ha_testing {
-                        t.danger
-                    } else {
-                        t.text_secondary
-                    },
-                    status_label,
-                )
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .max_w(px(340.))
-                .truncate(),
-            );
 
         let url_val = &self.cfg.home_assistant.url;
         let normalized_current_url = ha::normalize_url(url_val);
@@ -3290,7 +3468,6 @@ impl Panel {
                     !normalized_current_url.is_empty() && normalized_current_url == item.url;
                 let pick_url = item.url.clone();
                 let pick_name = item.name.clone();
-                let is_ts = item.source == "Tailscale";
                 if i > 0 {
                     found_list = found_list.child(hairline(t));
                 }
@@ -3308,37 +3485,20 @@ impl Panel {
                                 .flex_1()
                                 .min_w_0()
                                 .child(
-                                    row()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(t.text_primary)
-                                                .truncate()
-                                                .child(item.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .bg(if is_ts { t.info_soft } else { t.selected })
-                                                .text_color(if is_ts {
-                                                    t.info
-                                                } else {
-                                                    t.text_secondary
-                                                })
-                                                .child(item.source),
-                                        ),
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(t.text_primary)
+                                        .truncate()
+                                        .child(item.name.clone()),
                                 )
                                 .child(
-                                    num_text(t.text_muted, format!("{} · {}", item.url, item.detail))
-                                        .text_size(px(12.))
-                                        .truncate(),
+                                    num_text(
+                                        t.text_muted,
+                                        format!("{} · {} · {}", item.source, item.url, item.detail),
+                                    )
+                                    .text_size(px(12.))
+                                    .truncate(),
                                 ),
                         )
                         .child(sec_btn(
@@ -3367,18 +3527,13 @@ impl Panel {
         let conn_card = card(t)
             .gap_3p5()
             .child(
-                row()
-                    .justify_between()
-                    .child(
-                        colx()
-                            .gap_0p5()
-                            .child(section_title(t, "Home Assistant connection"))
-                            .child(meta(
-                                t,
-                                "Connect an instance to power Home Assistant tiles and Stream Deck keys.",
-                            )),
-                    )
-                    .child(status_pill),
+                colx()
+                    .gap_0p5()
+                    .child(section_title(t, "Home Assistant connection"))
+                    .child(meta(
+                        t,
+                        "Connect an instance to power Home Assistant tiles and Stream Deck keys.",
+                    )),
             )
             .child(hairline(t))
             .child(
@@ -4001,18 +4156,6 @@ impl Panel {
         }
 
         let on = self.on == Some(true);
-        let status_dot = if on {
-            t.success
-        } else if self.on == Some(false) {
-            t.warning
-        } else {
-            t.text_muted
-        };
-        let status_text = match self.on {
-            Some(true) => "Display on",
-            Some(false) => "Standby",
-            None => "Unavailable",
-        };
 
         let mut theme_tray = seg_tray(t).w_full();
         for (mode, label) in [(Mode::Dark, "Dark"), (Mode::Light, "Light")] {
@@ -4048,8 +4191,7 @@ impl Panel {
                     .pb_3()
                     .child(
                         img(self.icon.clone())
-                            .size(px(36.))
-                            .rounded(px(R_MD)),
+                            .size(px(38.)),
                     )
                     .child(
                         colx()
@@ -4077,49 +4219,26 @@ impl Panel {
             )
             .child(div().px_4().child(hairline(t)))
             .child(
-                colx()
-                    .gap_2p5()
+                row()
+                    .gap_2()
                     .p_4()
                     .child(
-                        row()
-                            .justify_between()
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .child(div().size(px(8.)).rounded_full().bg(status_dot))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(t.text_secondary)
-                                            .child(status_text),
-                                    ),
-                            )
-                            .when(self.busy, |d| {
-                                d.child(spinner(12., t.text_muted, t.border_strong))
-                            }),
+                        sec_btn(t, "refresh", "Refresh", true, self.busy, cx, |s, _| {
+                            s.do_action(Action::Read)
+                        })
+                        .flex_1(),
                     )
                     .child(
-                        row()
-                            .gap_2()
-                            .child(
-                                sec_btn(t, "refresh", "Refresh", true, self.busy, cx, |s, _| {
-                                    s.do_action(Action::Read)
-                                })
-                                .flex_1(),
-                            )
-                            .child(
-                                sec_btn(
-                                    t,
-                                    "power",
-                                    if on { "Standby" } else { "Wake" },
-                                    true,
-                                    self.busy,
-                                    cx,
-                                    move |s, _| s.do_action(Action::Power(!on)),
-                                )
-                                .flex_1(),
-                            ),
+                        sec_btn(
+                            t,
+                            "power",
+                            if on { "Standby" } else { "Wake" },
+                            true,
+                            self.busy,
+                            cx,
+                            move |s, _| s.do_action(Action::Power(!on)),
+                        )
+                        .flex_1(),
                     ),
             )
     }
@@ -4234,7 +4353,6 @@ impl Render for Panel {
                         row()
                             .flex_none()
                             .h(px(STATUSBAR_H))
-                            .justify_between()
                             .pl_2()
                             .pr_4()
                             .bg(t.surface_base)
@@ -4246,17 +4364,6 @@ impl Render for Panel {
                                     .text_size(px(11.5))
                                     .text_color(status_color)
                                     .child(self.msg.clone()),
-                            )
-                            .child(
-                                num_text(
-                                    t.text_muted,
-                                    if self.tray.is_some() {
-                                        "DDC/CI · Tray active"
-                                    } else {
-                                        "DDC/CI"
-                                    },
-                                )
-                                .text_size(px(11.5)),
                             ),
                     ),
             )
@@ -4282,15 +4389,52 @@ impl Render for Panel {
                             .rounded_full()
                             .bg(t.surface_elevated)
                             .border_1()
-                            .border_color(if target.is_some() {
-                                t.accent
-                            } else {
-                                t.border_strong
-                            })
+                            .border_color(t.border_strong)
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text_primary)
-                            .shadow_md()
+                            .child(label),
+                    )
+                } else {
+                    d
+                }
+            })
+            .when(self.drag_ha_moved, |d| {
+                if let Some((wid, from)) = self.drag_ha_tile
+                    && let Some(w) = self.widget(wid)
+                    && let Some(tile) = w.settings.ha_tiles.get(from)
+                {
+                    let pos = self.drag_ha_cursor;
+                    let name = if !tile.label.trim().is_empty() {
+                        tile.label.clone()
+                    } else if let Some(e) = ha::entity(&tile.entity_id) {
+                        e.tile_name().to_string()
+                    } else {
+                        tile.entity_id.clone()
+                    };
+                    let target = self.drag_ha_gap.and_then(|g| {
+                        widgets::Layout::gap_to_target(from, g, w.settings.ha_tiles.len())
+                    });
+                    let label = match target {
+                        Some(to) => format!("{name}  #{}", to + 1),
+                        None => name,
+                    };
+                    d.child(
+                        div()
+                            .absolute()
+                            .left(pos.x + px(10.))
+                            .top(pos.y + px(16.))
+                            .flex()
+                            .items_center()
+                            .h(px(28.))
+                            .px_3()
+                            .rounded_full()
+                            .bg(t.surface_elevated)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_primary)
                             .child(label),
                     )
                 } else {
@@ -4316,6 +4460,13 @@ impl Render for Panel {
                 if s.drag_page.is_some() && e.keystroke.key.eq_ignore_ascii_case("escape") {
                     cx.stop_propagation();
                     s.clear_page_drag();
+                    w.refresh();
+                    cx.notify();
+                    return;
+                }
+                if s.drag_ha_tile.is_some() && e.keystroke.key.eq_ignore_ascii_case("escape") {
+                    cx.stop_propagation();
+                    s.clear_ha_drag();
                     w.refresh();
                     cx.notify();
                     return;
@@ -4482,6 +4633,27 @@ impl Render for Panel {
                 }
             }))
             .on_mouse_move(cx.listener(|s, e: &MouseMoveEvent, _, cx| {
+                if let Some((wid, _from)) = s.drag_ha_tile {
+                    if e.pressed_button != Some(MouseButton::Left) {
+                        s.clear_ha_drag();
+                        cx.notify();
+                        return;
+                    }
+                    s.drag_ha_cursor = e.position;
+                    let can_reorder = s.widget(wid).is_some_and(|w| w.settings.ha_tiles.len() > 1);
+                    if !s.drag_ha_moved && can_reorder {
+                        let dx = (e.position.x - s.drag_ha_origin.x).abs();
+                        let dy = (e.position.y - s.drag_ha_origin.y).abs();
+                        if dx >= px(6.) || dy >= px(6.) {
+                            s.drag_ha_moved = true;
+                        }
+                    }
+                    if s.drag_ha_moved {
+                        s.drag_ha_gap = s.ha_tile_drop_gap(e.position);
+                        cx.notify();
+                    }
+                    return;
+                }
                 if let Some(_from) = s.drag_page {
                     if e.pressed_button != Some(MouseButton::Left) {
                         s.clear_page_drag();
@@ -4547,6 +4719,19 @@ impl Render for Panel {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
                     s.release(e.position.x, cx);
+                    if let Some((wid, from)) = s.drag_ha_tile {
+                        let moved = s.drag_ha_moved;
+                        let gap = if moved {
+                            s.ha_tile_drop_gap(e.position)
+                        } else {
+                            None
+                        };
+                        s.clear_ha_drag();
+                        if moved {
+                            s.drop_ha_tile(wid, from, gap);
+                        }
+                        cx.notify();
+                    }
                     if let Some(from) = s.drag_page {
                         let moved = s.drag_page_moved;
                         let gap = if moved {
@@ -4583,6 +4768,10 @@ impl Render for Panel {
                 MouseButton::Left,
                 cx.listener(|s, e: &MouseUpEvent, _, cx| {
                     s.release(e.position.x, cx);
+                    if s.drag_ha_tile.is_some() {
+                        s.clear_ha_drag();
+                        cx.notify();
+                    }
                     if s.drag_page.is_some() {
                         s.clear_page_drag();
                         cx.notify();

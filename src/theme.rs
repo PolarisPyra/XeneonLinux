@@ -2,7 +2,7 @@
 //!
 //! All control-window colors, radii, shadows, and typography helpers live here
 //! so Dark and Light modes stay in parity and no component scatters raw hex values.
-use gpui::{BoxShadow, FontFeatures, Hsla, Rgba, point, px, rgb, rgba};
+use gpui::{FontFeatures, Rgba, rgb, rgba};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, OnceLock};
 
@@ -36,7 +36,6 @@ pub const COMPACT_H: f32 = 28.;
 /// Semantic UI chrome tokens for the active color mode.
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
-    pub mode: Mode,
     // Surface tiers
     pub surface_base: Rgba,
     pub surface_recessed: Rgba,
@@ -52,6 +51,7 @@ pub struct Tokens {
     pub border_subtle: Rgba,
     pub border_card: Rgba,
     pub border_strong: Rgba,
+    pub border_focus: Rgba,
     // Text hierarchy
     pub text_primary: Rgba,
     pub text_secondary: Rgba,
@@ -63,19 +63,14 @@ pub struct Tokens {
     pub accent_pressed: Rgba,
     pub accent_ink: Rgba,
     pub accent_text: Rgba,
-    pub accent_ring: Rgba,
     pub accent_selection: Rgba,
-    pub accent_soft: Rgba,
     pub accent_container: Rgba,
     // Semantic status
-    pub success: Rgba,
-    pub success_soft: Rgba,
     pub warning: Rgba,
-    pub warning_soft: Rgba,
     pub danger: Rgba,
-    pub danger_soft: Rgba,
+    pub danger_pressed: Rgba,
+    pub danger_ink: Rgba,
     pub info: Rgba,
-    pub info_soft: Rgba,
     // Picture RGB channel colors (data-vis / hardware controls)
     pub chan_r: Rgba,
     pub chan_g: Rgba,
@@ -86,7 +81,6 @@ impl Tokens {
     pub fn of(mode: Mode) -> Self {
         match mode {
             Mode::Dark => Self {
-                mode,
                 surface_base: rgb(0x111114),
                 surface_recessed: rgb(0x070708),
                 surface_elevated: rgb(0x15151a),
@@ -99,6 +93,7 @@ impl Tokens {
                 border_subtle: rgba(0xffffff0f),
                 border_card: rgba(0xffffff14),
                 border_strong: rgba(0xffffff17),
+                border_focus: rgba(0xffffff42),
                 text_primary: rgb(0xffffff),
                 text_secondary: rgb(0xbcbdc6),
                 text_muted: rgb(0x87888f),
@@ -108,24 +103,18 @@ impl Tokens {
                 accent_pressed: rgb(0xd7b02c),
                 accent_ink: rgb(0x0a0a0c),
                 accent_text: rgb(0xecc642),
-                accent_ring: rgba(0xecc6428c),
                 accent_selection: rgba(0xecc64258),
-                accent_soft: rgba(0xecc6421f),
                 accent_container: rgb(0x24242a),
-                success: rgb(0x7aae66),
-                success_soft: rgba(0x7aae6622),
                 warning: rgb(0xf3c949),
-                warning_soft: rgba(0xf3c94922),
-                danger: rgb(0xde5555),
-                danger_soft: rgba(0xde555524),
-                info: rgb(0x60a5fa),
-                info_soft: rgba(0x60a5fa22),
+                danger: rgb(0xc93b3b),
+                danger_pressed: rgb(0xb03030),
+                danger_ink: rgb(0xffffff),
+                info: rgb(0x2563eb),
                 chan_r: rgb(0xe57373),
                 chan_g: rgb(0x7aae66),
                 chan_b: rgb(0x64a3f5),
             },
             Mode::Light => Self {
-                mode,
                 surface_base: rgb(0xfafafa),
                 surface_recessed: rgb(0xffffff),
                 surface_elevated: rgb(0xf2f2f4),
@@ -138,6 +127,7 @@ impl Tokens {
                 border_subtle: rgba(0x0a0a0c0f),
                 border_card: rgba(0x0a0a0c12),
                 border_strong: rgba(0x0a0a0c1a),
+                border_focus: rgba(0x0a0a0c42),
                 text_primary: rgb(0x0a0a0c),
                 text_secondary: rgb(0x3f3f46),
                 text_muted: rgb(0x71717a),
@@ -147,69 +137,18 @@ impl Tokens {
                 accent_pressed: rgb(0xc89e1b),
                 accent_ink: rgb(0x0a0a0c),
                 accent_text: rgb(0x8c6400),
-                accent_ring: rgba(0xb080008c),
                 accent_selection: rgba(0xe4bc3250),
-                accent_soft: rgba(0xe4bc3224),
                 accent_container: rgb(0xececf0),
-                success: rgb(0x2e7d32),
-                success_soft: rgba(0x2e7d321c),
                 warning: rgb(0x8a6d00),
-                warning_soft: rgba(0x8a6d001c),
                 danger: rgb(0xc62828),
-                danger_soft: rgba(0xc628281c),
+                danger_pressed: rgb(0xa31d1d),
+                danger_ink: rgb(0xffffff),
                 info: rgb(0x2563eb),
-                info_soft: rgba(0x2563eb1a),
                 chan_r: rgb(0xc62828),
                 chan_g: rgb(0x2e7d32),
                 chan_b: rgb(0x1d4ed8),
             },
         }
-    }
-
-    /// Beveled treatment reserved exclusively for primary CTA buttons.
-    pub fn primary_cta_shadows(&self) -> Vec<BoxShadow> {
-        let drop_a = if self.mode.is_dark() { 0.22 } else { 0.14 };
-        let drop_b = if self.mode.is_dark() { 0.18 } else { 0.10 };
-        vec![
-            BoxShadow {
-                color: Hsla::from(rgba(0xffffff47)),
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(0.),
-                spread_radius: px(0.),
-                inset: true,
-            },
-            BoxShadow {
-                color: Hsla::from(rgba(0x0000001c)),
-                offset: point(px(0.), px(-1.5)),
-                blur_radius: px(0.),
-                spread_radius: px(0.),
-                inset: true,
-            },
-            BoxShadow {
-                color: Hsla {
-                    h: 0.,
-                    s: 0.,
-                    l: 0.,
-                    a: drop_b,
-                },
-                offset: point(px(0.), px(1.)),
-                blur_radius: px(2.),
-                spread_radius: px(0.),
-                inset: false,
-            },
-            BoxShadow {
-                color: Hsla {
-                    h: 0.,
-                    s: 0.,
-                    l: 0.,
-                    a: drop_a,
-                },
-                offset: point(px(0.), px(4.)),
-                blur_radius: px(12.),
-                spread_radius: px(-4.),
-                inset: false,
-            },
-        ]
     }
 }
 

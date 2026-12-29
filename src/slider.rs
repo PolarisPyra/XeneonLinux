@@ -105,6 +105,11 @@ impl Drop for Edge {
     }
 }
 
+/// Put the display into standby or wake it directly over libddcutil.
+pub fn switch_power(on: bool) -> Result<()> {
+    Edge::open().and_then(|edge| edge.switch_power(on))
+}
+
 #[derive(Clone, Copy)]
 pub enum Job {
     Set(usize, u16, u64),

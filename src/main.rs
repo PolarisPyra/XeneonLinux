@@ -547,9 +547,51 @@ static SHOW_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// Set when the control window should be hidden to the tray (its close button,
 /// or a deferred close that waited for a display update to finish).
 static HIDE_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set by SIGUSR2 when the Standby widget on the Edge display is tapped.
+static STANDBY_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Guard and immediate visual feedback flag while a Standby tap is in progress.
+static STANDBY_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn on_show_signal(_: libc::c_int) {
     SHOW_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+extern "C" fn on_standby_signal(_: libc::c_int) {
+    STANDBY_REQUEST.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn standby_busy() -> bool {
+    STANDBY_BUSY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Put the Xeneon Edge into standby from the Edge widget display. Routes
+/// through the running control app via SIGUSR2 when present so its DDC worker
+/// and tray/window state stay in sync, falling back to direct DDC otherwise.
+pub fn trigger_standby_from_edge() {
+    use std::sync::atomic::Ordering;
+    if STANDBY_BUSY.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if let Some(pid) = running_window_pid()
+        && (unsafe { libc::kill(pid as i32, libc::SIGUSR2) }) == 0
+    {
+        thread::spawn(|| {
+            thread::sleep(Duration::from_millis(2500));
+            STANDBY_BUSY.store(false, Ordering::Release);
+        });
+        return;
+    }
+    thread::spawn(|| {
+        let ok = slider::switch_power(false)
+            .or_else(|_| device::switch(false))
+            .is_ok();
+        if ok {
+            let mut cached = Cached::load();
+            cached.on = Some(false);
+            cached.save();
+        }
+        STANDBY_BUSY.store(false, Ordering::Release);
+    });
 }
 
 fn main_pid_path() -> PathBuf {
@@ -633,6 +675,15 @@ struct Panel {
     drag_page_moved: bool,
     /// Insertion gap (`0..=pages.len()`) under the pointer while dragging a page.
     drag_page_gap: Option<usize>,
+    /// Per-row bounds of assigned Home Assistant entities for drag-to-reorder.
+    ha_tile_bounds: Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
+    /// `(widget_id, index)` currently pressed/dragged in Assigned entities.
+    drag_ha_tile: Option<(u64, usize)>,
+    drag_ha_origin: Point<Pixels>,
+    drag_ha_cursor: Point<Pixels>,
+    drag_ha_moved: bool,
+    /// Insertion gap (`0..=tiles.len()`) under the pointer while dragging an HA entity.
+    drag_ha_gap: Option<usize>,
     /// Widget being dragged to a new slot, and the slot under the pointer.
     moving: Option<u64>,
     move_target: Option<usize>,
@@ -690,6 +741,7 @@ struct Panel {
     tracks: [Rc<Cell<Bounds<Pixels>>>; 6],
     auto_off: bool,
     last_slot: Option<usize>,
+    #[allow(dead_code)] // Held alive to keep the system tray icon registered.
     tray: Option<ksni::blocking::Handle<Tray>>,
     ticks: u64,
     now: DateTime<Local>,
@@ -842,6 +894,12 @@ impl Panel {
                                 }
                                 _ => {}
                             }
+                        }
+                        if STANDBY_REQUEST.swap(false, std::sync::atomic::Ordering::Relaxed)
+                            && !s.busy
+                        {
+                            s.do_action(Action::Power(false));
+                            need = true;
                         }
                         while let Ok((target, path)) = s.pick_rx.try_recv() {
                             if path.is_empty() {
@@ -1021,6 +1079,12 @@ impl Panel {
             drag_page_cursor: Point::default(),
             drag_page_moved: false,
             drag_page_gap: None,
+            ha_tile_bounds: Rc::new(std::cell::RefCell::new(Vec::new())),
+            drag_ha_tile: None,
+            drag_ha_origin: Point::default(),
+            drag_ha_cursor: Point::default(),
+            drag_ha_moved: false,
+            drag_ha_gap: None,
             moving: None,
             move_target: None,
             placing: None,
@@ -1071,7 +1135,7 @@ impl Panel {
             thumb: 0.,
             icon: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
-                include_bytes!("../assets/xeneonlinux.png").to_vec(),
+                include_bytes!("../assets/xeneonlinux-sidebar.png").to_vec(),
             )),
             rx,
             actions,
@@ -1596,6 +1660,72 @@ impl Panel {
         self.drag_page_moved = false;
         self.drag_page_gap = None;
     }
+    /// Clear any in-progress Home Assistant entity drag state.
+    fn clear_ha_drag(&mut self) {
+        self.drag_ha_tile = None;
+        self.drag_ha_moved = false;
+        self.drag_ha_gap = None;
+    }
+    /// Compute the vertical insertion gap (`0..=tiles.len()`) under `position`
+    /// in the Home Assistant assigned-entities list.
+    fn ha_tile_drop_gap(&self, position: Point<Pixels>) -> Option<usize> {
+        let bounds = self.ha_tile_bounds.borrow();
+        if bounds.is_empty() {
+            return None;
+        }
+        let mut min_x = px(f32::INFINITY);
+        let mut max_x = px(f32::NEG_INFINITY);
+        for b in bounds.iter() {
+            if b.size.width > px(0.) && b.size.height > px(0.) {
+                if b.origin.x < min_x {
+                    min_x = b.origin.x;
+                }
+                let right = b.origin.x + b.size.width;
+                if right > max_x {
+                    max_x = right;
+                }
+            }
+        }
+        if min_x > max_x {
+            return None;
+        }
+        if position.x < min_x - px(160.) || position.x > max_x + px(160.) {
+            return None;
+        }
+        for (i, b) in bounds.iter().enumerate() {
+            let mid_y = b.origin.y + b.size.height / 2.;
+            if position.y < mid_y {
+                return Some(i);
+            }
+        }
+        Some(bounds.len())
+    }
+    /// Move assigned Home Assistant entity `from` to index `to` on widget `wid`.
+    fn move_ha_tile(&mut self, wid: u64, from: usize, to: usize) {
+        let Some(w) = self.layout.widget_mut(wid) else {
+            return;
+        };
+        let len = w.settings.ha_tiles.len();
+        if from >= len || to >= len || from == to {
+            return;
+        }
+        let item = w.settings.ha_tiles.remove(from);
+        w.settings.ha_tiles.insert(to, item);
+        self.save();
+        self.sync_edge();
+        self.msg = "Entity order updated".into();
+    }
+    /// Complete a dragged Home Assistant entity reorder from `from` to `gap`.
+    fn drop_ha_tile(&mut self, wid: u64, from: usize, gap: Option<usize>) {
+        let Some(gap) = gap else { return };
+        let Some(len) = self.widget(wid).map(|w| w.settings.ha_tiles.len()) else {
+            return;
+        };
+        let Some(to) = widgets::Layout::gap_to_target(from, gap, len) else {
+            return;
+        };
+        self.move_ha_tile(wid, from, to);
+    }
     /// Compute the page insertion gap (`0..=pages.len()`) under `position`, or
     /// `None` if the pointer has moved far away from the page bar vertically.
     fn page_drop_gap(&self, position: Point<Pixels>) -> Option<usize> {
@@ -1648,14 +1778,15 @@ impl Panel {
             self.msg = format!("Moved Page {} to Page {}", from + 1, new_idx + 1);
         }
     }
-    /// Move the dragged widget to the slot under the pointer, if that spot fits.
+    /// Move the dragged widget to the cell under the pointer, resizing or
+    /// swapping neighboring widgets when needed.
     fn drop_widget(&mut self) {
         let Some(id) = self.moving.take() else {
             self.move_target = None;
             return;
         };
         let target = self.move_target.take();
-        let Some(slot) = target else { return };
+        let Some(raw_slot) = target else { return };
         let page_idx = self.wpage.min(self.layout.pages.len().saturating_sub(1));
         let Some(page) = self.layout.pages.get(page_idx) else {
             return;
@@ -1663,27 +1794,26 @@ impl Panel {
         let Some(w) = page.widgets.iter().find(|w| w.id == id) else {
             return;
         };
-        if w.slot == slot {
+        let current_slot = w.slot;
+        let Some(plan) = page.plan_move(id, raw_slot) else {
+            self.msg = "No room to move there without replacing another widget".into();
+            return;
+        };
+        if plan.slot == current_slot && plan.changes.is_empty() {
             return;
         }
-        if page.fits(slot, w.size, Some(id)) {
-            if let Some(w) = self.layout.pages[page_idx]
-                .widgets
-                .iter_mut()
-                .find(|w| w.id == id)
-            {
-                w.slot = slot;
-            }
+        if let Some(adjusted) = self.layout.move_smart(page_idx, id, raw_slot) {
             self.save();
             self.sync_edge();
-            self.msg = "Widget moved".into();
-        } else {
-            self.msg = "That spot is already taken".into();
+            self.msg = match adjusted {
+                0 => "Widget moved".into(),
+                1 => "Widget moved, resized neighbor to fit".into(),
+                n => format!("Widget moved, resized {n} neighbors to fit"),
+            };
         }
     }
-    /// Anchor slot under the pointer inside the page preview for a widget of
-    /// `size`, ignoring whether the spot is free.
-    fn preview_anchor_any(&self, position: Point<Pixels>, size: widgets::Size) -> Option<usize> {
+    /// Raw grid cell (`0..SLOTS`) under the pointer inside the page preview.
+    fn preview_raw_cell(&self, position: Point<Pixels>) -> Option<usize> {
         let b = self.preview.get();
         if b.size.width <= px(0.) || b.size.height <= px(0.) {
             return None;
@@ -1694,66 +1824,54 @@ impl Panel {
             return None;
         }
         let raw = if self.layout.portrait {
-            ((fy * widgets::SLOTS as f32).floor() as usize).min(widgets::SLOTS - 1)
+            let row = ((fx * widgets::ROWS as f32).floor() as usize).min(widgets::ROWS - 1);
+            let col = ((fy * widgets::COLS as f32).floor() as usize).min(widgets::COLS - 1);
+            col * widgets::ROWS + row
         } else {
             let col = ((fx * widgets::COLS as f32).floor() as usize).min(widgets::COLS - 1);
             let row = ((fy * widgets::ROWS as f32).floor() as usize).min(widgets::ROWS - 1);
             col * widgets::ROWS + row
         };
-        Some(widgets::Page::clamp_slot(raw, size))
+        Some(raw)
     }
-    /// Anchor slot under the pointer inside the page preview for a widget of
-    /// `size`, when that spot can hold it.
-    fn preview_anchor(
-        &self,
-        position: Point<Pixels>,
-        size: widgets::Size,
-        except: Option<u64>,
-    ) -> Option<usize> {
-        let anchor = self.preview_anchor_any(position, size)?;
-        let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
-        let page_ref = self.layout.pages.get(page)?;
-        page_ref.fits(anchor, size, except).then_some(anchor)
-    }
-    /// Slot under the pointer for the widget being moved.
+    /// Target cell under the pointer for the widget being moved, when a
+    /// non-destructive move plan exists there.
     fn preview_slot(&self, position: Point<Pixels>) -> Option<usize> {
         let id = self.moving?;
+        let raw = self.preview_raw_cell(position)?;
         let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
-        let size = self
-            .layout
-            .pages
-            .get(page)?
-            .widgets
-            .iter()
-            .find(|w| w.id == id)?
-            .size;
-        self.preview_anchor(position, size, Some(id))
+        self.layout.pages.get(page)?.plan_move(id, raw)?;
+        Some(raw)
     }
-    /// Slot under the pointer for a catalog widget being dragged onto the
-    /// preview. Any anchor is allowed: occupied spots are replaced on drop.
+    /// Target cell under the pointer for a catalog widget being dragged onto
+    /// the preview.
     fn place_slot(&self, position: Point<Pixels>) -> Option<usize> {
-        let kind = self.placing?;
-        self.preview_anchor_any(position, kind.default_size())
+        self.placing?;
+        self.preview_raw_cell(position)
     }
-    /// Place the catalog widget being dragged on the slot under the pointer.
+    /// Place the catalog widget being dragged on the cell under the pointer,
+    /// auto-fitting empty space or resizing partially covered neighbors.
     fn drop_new(&mut self) {
         let Some(kind) = self.placing.take() else {
             self.place_target = None;
             return;
         };
         let target = self.place_target.take();
-        let Some(slot) = target else {
+        let Some(raw_slot) = target else {
             return;
         };
         let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
-        if let Some((id, replaced)) = self.layout.place_replacing(page, slot, kind) {
+        if let Some((id, resized, replaced)) = self.layout.place_smart(page, raw_slot, kind) {
             self.sel = Some(id);
             self.save();
             self.sync_edge();
-            self.msg = match replaced {
-                0 => format!("{} placed", kind.name()),
-                1 => format!("{} placed, replaced the widget there", kind.name()),
-                n => format!("{} placed, replaced {n} widgets", kind.name()),
+            self.msg = match (resized, replaced) {
+                (0, 0) => format!("{} placed", kind.name()),
+                (1, 0) => format!("{} placed, resized neighbor to fit", kind.name()),
+                (r, 0) => format!("{} placed, resized {r} neighbors to fit", kind.name()),
+                (0, 1) => format!("{} placed, replaced the widget there", kind.name()),
+                (0, d) => format!("{} placed, replaced {d} widgets", kind.name()),
+                (r, d) => format!("{} placed, resized {r} and replaced {d}", kind.name()),
             };
         }
     }
@@ -1771,6 +1889,7 @@ impl Panel {
         self.placing = None;
         self.place_target = None;
         self.clear_page_drag();
+        self.clear_ha_drag();
     }
     fn browse(&mut self, target: PickTarget, title: &'static str, dir: bool) {
         let tx = self.pick_tx.clone();
@@ -2405,11 +2524,15 @@ fn main() {
     if forward_to_running() {
         return;
     }
-    // SAFETY: installing a handler that only flips an atomic flag.
+    // SAFETY: installing handlers that only flip atomic flags.
     unsafe {
         libc::signal(
             libc::SIGUSR1,
             on_show_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGUSR2,
+            on_standby_signal as *const () as libc::sighandler_t,
         );
     }
     let pidfile = main_pid_path();

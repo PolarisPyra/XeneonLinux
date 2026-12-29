@@ -4,8 +4,8 @@ use crate::{
     icons::{self, Icon},
     live::Live,
     widgets::{
-        DECK_DEFAULT_COLOR, DeckAction, DeckKey, Kind, Layout, MediaControl, ROWS, SLOTS, Sensor,
-        Size, Theme, Widget, cells,
+        COLS, DECK_DEFAULT_COLOR, DeckAction, DeckKey, Kind, Layout, MediaControl, ROWS, Sensor,
+        Size, Theme, Widget,
     },
 };
 use chrono::{DateTime, Local, Timelike};
@@ -62,16 +62,22 @@ impl Ctx<'_> {
 
 /// Fractional rectangle (x, y, w, h) for a widget footprint.
 pub fn rect(slot: usize, size: Size, portrait: bool) -> (f32, f32, f32, f32) {
-    let n = cells(slot, size).map(|c| c.len()).unwrap_or(1) as f32;
+    let col = (slot / ROWS) as f32;
+    let row = (slot % ROWS) as f32;
+    let (w, h) = size.cells();
     if portrait {
-        (0., slot as f32 / SLOTS as f32, 1., n / SLOTS as f32)
-    } else {
-        let (w, h) = size.cells();
         (
-            (slot / ROWS) as f32 / 3.,
-            (slot % ROWS) as f32 / 2.,
-            w as f32 / 3.,
-            h as f32 / 2.,
+            row / ROWS as f32,
+            col / COLS as f32,
+            h as f32 / ROWS as f32,
+            w as f32 / COLS as f32,
+        )
+    } else {
+        (
+            col / COLS as f32,
+            row / ROWS as f32,
+            w as f32 / COLS as f32,
+            h as f32 / ROWS as f32,
         )
     }
 }
@@ -458,6 +464,7 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         Kind::VolumeFaders => vfaders(w, c, tile),
         Kind::StreamDeck => stream_deck(w, c, tile),
         Kind::HomeAssistant => home_assistant(w, c, tile),
+        Kind::Standby => standby(w, c, tile),
         Kind::LaunchApp => {
             if s.apps.is_empty() {
                 empty(c, w.kind, "Add apps in the widget settings").into_any_element()
@@ -3230,6 +3237,80 @@ fn home_assistant(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         .child(header)
         .child(grid)
         .into_any_element()
+}
+
+fn standby(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
+    let min_dim = tile.0.min(tile.1);
+    let badge = (min_dim * 0.36).clamp(72., 156.);
+    let icon_sz = badge * 0.48;
+    let title_sz = (min_dim * 0.085).clamp(24., 44.);
+    let sub_sz = (min_dim * 0.052).clamp(16., 26.);
+    let gap = (min_dim * 0.045).clamp(10., 22.);
+    let busy = c.interactive && crate::standby_busy();
+    let accent_bg = rgba((c.theme.accent << 8) | if busy { 0x16 } else { 0x26 });
+    let accent_ring = rgba((c.theme.accent << 8) | if busy { 0x33 } else { 0x5c });
+
+    let el = div()
+        .id(SharedString::from(format!("standby-{}", w.id)))
+        .size_full()
+        .p(c.px(24.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(c.px(gap))
+        .child(
+            div()
+                .size(c.px(badge))
+                .rounded_full()
+                .bg(accent_bg)
+                .border_2()
+                .border_color(accent_ring)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Icon::Power.el(icon_sz * c.scale, c.accent())),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(c.px(4.))
+                .child(
+                    div()
+                        .text_size(c.font(title_sz))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if busy { c.dim() } else { c.fg() })
+                        .child(if busy {
+                            "Entering standby…"
+                        } else {
+                            "Standby"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(c.font(sub_sz))
+                        .text_color(c.dim())
+                        .child(if busy {
+                            "Powering off display"
+                        } else {
+                            "Tap to power off"
+                        }),
+                ),
+        );
+
+    if c.interactive {
+        el.cursor_pointer()
+            .hover(|d| d.bg(rgba(0xffffff12)))
+            .on_click(|_, window, _| {
+                crate::trigger_standby_from_edge();
+                window.refresh();
+            })
+            .into_any_element()
+    } else {
+        el.into_any_element()
+    }
 }
 
 /// The full widget screen for one page, as shown on the Edge.
