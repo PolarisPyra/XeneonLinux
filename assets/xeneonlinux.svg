@@ -1,27 +1,69 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <title>Xeneon Edge</title>
   <defs>
-    <linearGradient id="enamel" gradientUnits="userSpaceOnUse" x1="46" y1="10" x2="79" y2="106">
-      <stop stop-color="#d4fff0"/><stop offset=".26" stop-color="#79ffe0"/>
-      <stop offset=".60" stop-color="#33e3dd"/><stop offset="1" stop-color="#40baff"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#222229"/>
+      <stop offset="52%" stop-color="#141419"/>
+      <stop offset="100%" stop-color="#0b0b0e"/>
     </linearGradient>
-    <linearGradient id="depth" x2="0" y2="1">
-      <stop stop-color="#1197ac"/><stop offset="1" stop-color="#273c96"/>
+    <linearGradient id="bezel" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2e303a"/>
+      <stop offset="100%" stop-color="#121218"/>
     </linearGradient>
-    <linearGradient id="shine" x2=".3" y2="1">
-      <stop stop-color="#fff"/><stop offset="1" stop-color="#96f9ff"/>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.07"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.03"/>
     </linearGradient>
+    <linearGradient id="silver" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#d2d4df"/>
+    </linearGradient>
+    <linearGradient id="silverDepth" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#696c7a"/>
+      <stop offset="100%" stop-color="#3c3e49"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="0.35">
+      <stop offset="0%" stop-color="#fce482"/>
+      <stop offset="55%" stop-color="#ecc642"/>
+      <stop offset="100%" stop-color="#d5a624"/>
+    </linearGradient>
+    <linearGradient id="goldDepth" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#a57b14"/>
+      <stop offset="100%" stop-color="#6d4f09"/>
+    </linearGradient>
+    <radialGradient id="amberGlow" cx="52%" cy="52%" r="46%">
+      <stop offset="0%" stop-color="#ecc642" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#ecc642" stop-opacity="0"/>
+    </radialGradient>
   </defs>
-  <!-- Sloped spine, clipped corners and a continuous ink edge. -->
-  <path fill="#0a1a38" stroke="#0a1a38" stroke-width="7" stroke-linejoin="round"
-        d="M42 10H111L118 16 114 34H46L43 46H94L101 52 97 70H40L37 82H99L107 89 103 109 94 118H27L16 107 10 99 25 25Z"/>
-  <path fill="url(#depth)" d="M111 10L118 16 114 34H53L46 28ZM94 46L101 52 97 70H47L40 64ZM99 82L107 89 103 109 94 118H27L10 99Z"/>
-  <path fill="#1972bc" d="M46 28H107L114 34H53ZM40 64H90L97 70H47Z"/>
-  <path fill="#344fd0" d="M20 109H86L94 118H27Z"/>
-  <path fill="#487df2" d="M86 109L95 100 103 109 94 118Z"/>
-  <path fill="#0e8db1" d="M107 28L111 10 118 16 114 34Z"/>
-  <path fill="#1362b4" d="M90 64L94 46 101 52 97 70Z"/>
-  <path fill="url(#enamel)" d="M42 10H111L107 28H46L43 46H94L90 64H40L37 82H99L95 100 86 109H20L10 99 25 25Z"/>
-  <path fill="url(#shine)" d="M42 10H111L108 13H43L28 27 13 98 20 109 10 99 25 25ZM43 46H94L91 49H42ZM37 82H99L96 85H36Z"/>
-  <path fill="#087caf" opacity=".5" d="M20 109L22 105H84L92 98 95 100 86 109Z"/>
+
+  <!-- Outer anodized squircle housing -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#amberGlow)"/>
+  <rect x="7" y="7" width="114" height="114" rx="27" fill="none" stroke="url(#rim)" stroke-width="1.5"/>
+
+  <!-- Recessed display bezel frame -->
+  <rect x="18" y="24" width="92" height="80" rx="14" fill="#070709" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.2"/>
+  <rect x="19.5" y="25.5" width="89" height="77" rx="12.5" fill="none" stroke="url(#bezel)" stroke-width="1"/>
+
+  <!-- Optically centered machined "E" emblem (shifted up 2px for extrusion balance) -->
+  <g transform="translate(0, -2)">
+    <!-- Pseudo-3D depth extrusion -->
+    <g transform="translate(0, 4.5)">
+      <path d="M35 37 H93 L90.2 48 H45 L42.5 58 H30.5 L35 37 Z" fill="url(#silverDepth)"/>
+      <path d="M29.8 68 H41.5 L39.2 79 H92 L89.2 90 H32 C28.5 90 26.5 87.5 27.2 84 L29.8 68 Z" fill="url(#silverDepth)"/>
+      <path d="M47 58 H85 L82.3 69 H44.3 L47 58 Z" fill="url(#goldDepth)"/>
+    </g>
+
+    <!-- Front machined faces -->
+    <path d="M35 37 H93 L90.2 48 H45 L42.5 58 H30.5 L35 37 Z" fill="url(#silver)"/>
+    <path d="M29.8 68 H41.5 L39.2 79 H92 L89.2 90 H32 C28.5 90 26.5 87.5 27.2 84 L29.8 68 Z" fill="url(#silver)"/>
+    <path d="M47 58 H85 L82.3 69 H44.3 L47 58 Z" fill="url(#gold)"/>
+
+    <!-- Crisp top-edge specular highlights -->
+    <path d="M35.8 37.8 H92.2" stroke="#ffffff" stroke-opacity="0.9" stroke-width="1.2" stroke-linecap="round"/>
+    <path d="M47.8 58.8 H84.2" stroke="#fff7d4" stroke-opacity="0.92" stroke-width="1.2" stroke-linecap="round"/>
+    <path d="M40.0 79.8 H91.2" stroke="#ffffff" stroke-opacity="0.72" stroke-width="1.2" stroke-linecap="round"/>
+  </g>
 </svg>

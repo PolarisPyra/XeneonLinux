@@ -1,13 +1,21 @@
 //! Widget rendering shared by the editor preview and the Edge display surface.
 use crate::{
-    feeds,
+    feeds, ha,
     icons::{self, Icon},
     live::Live,
-    widgets::{Kind, Layout, ROWS, SLOTS, Sensor, Size, Theme, Widget, cells},
+    widgets::{
+        DECK_DEFAULT_COLOR, DeckAction, DeckKey, Kind, Layout, MediaControl, ROWS, SLOTS, Sensor,
+        Size, Theme, Widget, cells,
+    },
 };
 use chrono::{DateTime, Local, Timelike};
 use gpui::{prelude::*, *};
-use std::{cell::Cell, path::PathBuf, rc::Rc};
+use std::{
+    cell::Cell,
+    path::PathBuf,
+    rc::Rc,
+    sync::{Arc, Mutex},
+};
 
 /// Physical canvas of the XENEON EDGE in landscape.
 pub const EDGE: (f32, f32) = (2560., 720.);
@@ -24,6 +32,8 @@ pub struct Ctx<'a> {
     pub now: DateTime<Local>,
     /// Shared state for optimistic updates, when the live Edge screen renders.
     pub state: Option<crate::State>,
+    /// Shared Edge layout so Stream Deck page keys can switch pages directly.
+    pub layout: Option<Arc<Mutex<Layout>>>,
 }
 impl Ctx<'_> {
     fn px(&self, v: f32) -> Pixels {
@@ -446,6 +456,8 @@ pub fn widget(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
         Kind::Media => media(w, c, tile),
         Kind::VolumeControl => volume(w, c, tile),
         Kind::VolumeFaders => vfaders(w, c, tile),
+        Kind::StreamDeck => stream_deck(w, c, tile),
+        Kind::HomeAssistant => home_assistant(w, c, tile),
         Kind::LaunchApp => {
             if s.apps.is_empty() {
                 empty(c, w.kind, "Add apps in the widget settings").into_any_element()
@@ -2518,6 +2530,708 @@ fn web(w: &Widget, c: &Ctx) -> AnyElement {
     }
 }
 
+/// Scale each RGB channel of a 24-bit hex colour by `factor`.
+fn shade(hex: u32, factor: f32) -> Rgba {
+    let ch = |shift: u32| -> f32 {
+        ((((hex >> shift) & 0xff) as f32) * factor).clamp(0., 255.) / 255.
+    };
+    Rgba {
+        r: ch(16),
+        g: ch(8),
+        b: ch(0),
+        a: 1.,
+    }
+}
+
+/// Blend a 24-bit hex colour toward a dark base surface (`base`) by `alpha` (0..=1).
+fn tint_surface(base: u32, accent: u32, alpha: f32) -> Rgba {
+    let ch = |shift: u32| -> f32 {
+        let b = ((base >> shift) & 0xff) as f32;
+        let a = ((accent >> shift) & 0xff) as f32;
+        (b + (a - b) * alpha).clamp(0., 255.) / 255.
+    };
+    Rgba {
+        r: ch(16),
+        g: ch(8),
+        b: ch(0),
+        a: 1.,
+    }
+}
+
+/// Choose a contrasting foreground colour (white or dark) for a 24-bit background.
+fn contrast_fg(hex: u32) -> Rgba {
+    let r = ((hex >> 16) & 0xff) as f32;
+    let g = ((hex >> 8) & 0xff) as f32;
+    let b = (hex & 0xff) as f32;
+    let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    if luma > 165. {
+        rgb(0x111114)
+    } else {
+        rgb(0xffffff)
+    }
+}
+
+/// Square squircle layout metrics for the Stream Deck grid inside `tile`.
+fn deck_layout(tile: (f32, f32), cols: usize, rows: usize) -> (f32, f32, f32, f32, f32, f32) {
+    let cols_f = cols.max(1) as f32;
+    let rows_f = rows.max(1) as f32;
+    let min_side = tile.0.min(tile.1).max(1.);
+    let pad = (min_side * 0.045).clamp(10., 26.);
+    let avail_w = (tile.0 - pad * 2.).max(1.);
+    let avail_h = (tile.1 - pad * 2.).max(1.);
+    let gap = (min_side * 0.032)
+        .clamp(8., 20.)
+        .min(avail_w / (cols_f * 4.))
+        .min(avail_h / (rows_f * 4.));
+    let cell_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols_f).max(1.);
+    let cell_h = ((avail_h - gap * (rows.saturating_sub(1) as f32)) / rows_f).max(1.);
+    let key_dim = cell_w.min(cell_h);
+    let socket_pad = (key_dim * 0.03).clamp(2.5, 6.);
+    let socket_r = key_dim * 0.24;
+    let cap_r = (socket_r - socket_pad).max(key_dim * 0.18);
+    (pad, gap, key_dim, socket_pad, socket_r, cap_r)
+}
+
+/// Elgato Stream Deck style button grid: matte-black recessed deck plate with
+/// glossy squircle LCD keycaps inside dark sockets.
+fn stream_deck(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
+    let (cols, rows) = w.settings.deck_dims();
+    let (pad, gap, key_dim, socket_pad, socket_r, cap_r) = deck_layout(tile, cols, rows);
+    let icon_sz = (key_dim * 0.38).clamp(20., 76.);
+    let label_sz = (key_dim * 0.13).clamp(11., 22.);
+    let badge_sz = (key_dim * 0.095).clamp(9., 16.);
+
+    let active_page = c
+        .layout
+        .as_ref()
+        .and_then(|l| l.lock().ok().map(|g| g.active_page));
+
+    let mut deck = div()
+        .size_full()
+        .p(c.px(pad))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(c.px(gap))
+        .bg(linear_gradient(
+            180.,
+            linear_color_stop(rgb(0x141417), 0.),
+            linear_color_stop(rgb(0x0b0b0d), 1.),
+        ));
+
+    for r in 0..rows {
+        let mut row_el = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(c.px(gap));
+        for col in 0..cols {
+            let idx = r * cols + col;
+            let key: DeckKey = w.settings.deck_slot(idx);
+            let is_empty = key.action.is_empty();
+
+            // Resolve dynamic appearance from live audio/media/HA/page state.
+            let mut base_color = if key.color == 0 {
+                DECK_DEFAULT_COLOR
+            } else {
+                key.color
+            };
+            let mut status_badge: Option<(String, bool)> = None;
+            let mut default_label = String::new();
+            let mut custom_app_icon: Option<PathBuf> = None;
+            let mut built_in_icon: Option<Icon> = None;
+            let mut dynamic_svg: Option<Arc<[u8]>> = None;
+
+            match &key.action {
+                DeckAction::None => {}
+                DeckAction::LaunchApp { id, app_icon } => {
+                    custom_app_icon = app_icon.as_deref().and_then(feeds::icon);
+                    built_in_icon = Some(Icon::Grid);
+                    default_label = id
+                        .strip_suffix(".desktop")
+                        .unwrap_or(id)
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(id)
+                        .to_string();
+                }
+                DeckAction::Command { command } => {
+                    built_in_icon = Some(Icon::Terminal);
+                    default_label = command
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("Command")
+                        .to_string();
+                }
+                DeckAction::Url { url } => {
+                    built_in_icon = Some(Icon::External);
+                    default_label = url
+                        .trim_start_matches("https://")
+                        .trim_start_matches("http://")
+                        .split('/')
+                        .next()
+                        .unwrap_or("Link")
+                        .to_string();
+                }
+                DeckAction::Media { control } => {
+                    let playing = if !c.live.music.player.is_empty() {
+                        c.live.music.playing
+                    } else {
+                        c.live.media.playing
+                    };
+                    match control {
+                        MediaControl::PlayPause => {
+                            built_in_icon = Some(if playing { Icon::Pause } else { Icon::Play });
+                            default_label = if playing { "Pause" } else { "Play" }.into();
+                        }
+                        MediaControl::Prev => {
+                            built_in_icon = Some(Icon::Prev);
+                            default_label = "Prev".into();
+                        }
+                        MediaControl::Next => {
+                            built_in_icon = Some(Icon::Next);
+                            default_label = "Next".into();
+                        }
+                        MediaControl::MuteOutput => {
+                            let muted = c.live.muted;
+                            built_in_icon = Some(if muted {
+                                Icon::VolumeMute
+                            } else {
+                                Icon::Volume
+                            });
+                            default_label = if muted { "Muted" } else { "Mute" }.into();
+                            if muted {
+                                base_color = 0xc93535;
+                                status_badge = Some(("MUTED".into(), true));
+                            }
+                        }
+                        MediaControl::VolumeUp => {
+                            built_in_icon = Some(Icon::Volume);
+                            default_label = "Vol +".into();
+                            status_badge = Some((format!("{}%", c.live.volume), false));
+                        }
+                        MediaControl::VolumeDown => {
+                            built_in_icon = Some(Icon::Volume);
+                            default_label = "Vol −".into();
+                            status_badge = Some((format!("{}%", c.live.volume), false));
+                        }
+                    }
+                }
+                DeckAction::SwitchPage { page } => {
+                    built_in_icon = Some(Icon::Layers);
+                    default_label = format!("Page {}", page + 1);
+                    if active_page == Some(*page) {
+                        status_badge = Some(("ACTIVE".into(), true));
+                    }
+                }
+                DeckAction::HomeAssistant { entity_id, .. } => {
+                    built_in_icon = Some(Icon::HomeAssistant);
+                    let ent = ha::entity(entity_id);
+                    if let Some(mdi) = ent.as_ref().and_then(ha::HaEntity::mdi_icon_name) {
+                        dynamic_svg = ha::mdi_svg(mdi);
+                    }
+                    if let Some(ent) = ent {
+                        default_label = ent.tile_name().to_string();
+                        let accent = if key.color == 0 || key.color == DECK_DEFAULT_COLOR {
+                            ent.accent_color()
+                        } else {
+                            key.color
+                        };
+                        if ent.is_toggleable() {
+                            if ent.is_on() {
+                                base_color = accent;
+                                status_badge = Some((ent.display_state(), true));
+                            } else {
+                                base_color = 0x1a1b1f;
+                                status_badge = Some((ent.display_state(), false));
+                            }
+                        } else {
+                            if key.color == 0 || key.color == DECK_DEFAULT_COLOR {
+                                base_color = tint_rgb(0x18191e, accent, 0.42);
+                            }
+                            status_badge = Some((ent.display_state(), ent.is_on()));
+                        }
+                    } else {
+                        default_label = entity_id.clone();
+                    }
+                }
+            }
+
+            let label_text = if !key.label.trim().is_empty() {
+                key.label.clone()
+            } else {
+                default_label
+            };
+            let custom_img = key
+                .icon
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.exists());
+
+            let fg = if custom_img.is_some() {
+                rgb(0xffffff)
+            } else if is_empty {
+                rgb(0x3a3a42)
+            } else {
+                contrast_fg(base_color)
+            };
+
+            let mut cap = div()
+                .id(SharedString::from(format!("deck-{}-{idx}", w.id)))
+                .relative()
+                .size_full()
+                .rounded(c.px(cap_r))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .bg(if is_empty {
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(rgb(0x16161a), 0.),
+                        linear_color_stop(rgb(0x111114), 1.),
+                    )
+                } else {
+                    linear_gradient(
+                        180.,
+                        linear_color_stop(shade(base_color, 1.12), 0.),
+                        linear_color_stop(shade(base_color, 0.78), 1.),
+                    )
+                })
+                .shadow(vec![
+                    BoxShadow::new(px(0.), c.px(3.), rgba(0x000000aa).into())
+                        .blur_radius(c.px(6.)),
+                ]);
+
+            if let Some(path) = custom_img {
+                cap = cap.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .child(image(path, true)),
+                );
+                if !label_text.is_empty() {
+                    cap = cap.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .h(relative(0.45))
+                            .bg(linear_gradient(
+                                180.,
+                                linear_color_stop(rgba(0x00000000), 0.),
+                                linear_color_stop(rgba(0x000000cc), 1.),
+                            )),
+                    );
+                }
+            } else if !is_empty {
+                let visual = if let Some(p) = custom_app_icon {
+                    img(p).size(c.px(icon_sz)).into_any_element()
+                } else if let Some(bytes) = dynamic_svg {
+                    svg()
+                        .data(&bytes)
+                        .size(px(icon_sz * c.scale))
+                        .text_color(fg)
+                        .into_any_element()
+                } else if let Some(ic) = built_in_icon {
+                    ic.el(icon_sz * c.scale, fg).into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+                cap = cap.child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .pt(c.px(if status_badge.is_some() { 10. } else { 4. }))
+                        .child(visual),
+                );
+            }
+
+            // Subtle curved-glass LCD sheen on top of assigned keys.
+            if !is_empty {
+                cap = cap.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .top_0()
+                        .h(relative(0.36))
+                        .bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(0xffffff22), 0.),
+                            linear_color_stop(rgba(0xffffff00), 1.),
+                        )),
+                );
+            }
+
+            if let Some((badge, lit)) = status_badge {
+                cap = cap.child(
+                    div()
+                        .absolute()
+                        .top(c.px((cap_r * 0.32).max(6.)))
+                        .right(c.px((cap_r * 0.42).max(8.)))
+                        .px(c.px(6.))
+                        .py(c.px(2.))
+                        .rounded(c.px(6.))
+                        .bg(if lit {
+                            rgba(0x00000066)
+                        } else {
+                            rgba(0x00000044)
+                        })
+                        .text_size(c.font(badge_sz))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if lit { rgb(0xffffff) } else { rgb(0xb0b0b8) })
+                        .child(badge),
+                );
+            }
+
+            if !label_text.is_empty() && !is_empty {
+                cap = cap.child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .px(c.px((cap_r * 0.42).max(8.)))
+                        .pb(c.px((key_dim * 0.06).max(6.)))
+                        .pt(c.px(2.))
+                        .text_center()
+                        .truncate()
+                        .text_size(c.font(label_sz))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fg)
+                        .child(label_text),
+                );
+            }
+
+            let cap_el = if c.interactive && !is_empty {
+                let action = key.action.clone();
+                let state = c.state.clone();
+                let layout = c.layout.clone();
+                cap.cursor_pointer()
+                    .hover(|d| d.opacity(0.92))
+                    .on_click(move |_, window, _| {
+                        run_deck_action(&action, &state, &layout);
+                        window.refresh();
+                    })
+                    .into_any_element()
+            } else {
+                cap.into_any_element()
+            };
+
+            // Recessed Elgato socket around each LCD keycap (exact 1:1 squircle).
+            let socket = div()
+                .flex_none()
+                .size(c.px(key_dim))
+                .p(c.px(socket_pad))
+                .rounded(c.px(socket_r))
+                .bg(rgb(0x050506))
+                .border_1()
+                .border_color(rgb(0x222227))
+                .child(cap_el);
+            row_el = row_el.child(socket);
+        }
+        deck = deck.child(row_el);
+    }
+
+    deck.into_any_element()
+}
+
+fn tint_rgb(base: u32, accent: u32, alpha: f32) -> u32 {
+    let ch = |shift: u32| -> u32 {
+        let b = ((base >> shift) & 0xff) as f32;
+        let a = ((accent >> shift) & 0xff) as f32;
+        (b + (a - b) * alpha).clamp(0., 255.).round() as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+fn run_deck_action(
+    action: &DeckAction,
+    state: &Option<crate::State>,
+    layout: &Option<Arc<Mutex<Layout>>>,
+) {
+    match action {
+        DeckAction::None => {}
+        DeckAction::LaunchApp { id, .. } => {
+            if !id.is_empty() {
+                feeds::launch(id);
+            }
+        }
+        DeckAction::Command { command } => {
+            if !command.trim().is_empty() {
+                crate::live::spawn("sh", &["-c", command]);
+            }
+        }
+        DeckAction::Url { url } => {
+            if !url.trim().is_empty() {
+                feeds::open_url(url);
+            }
+        }
+        DeckAction::Media { control } => match control {
+            MediaControl::PlayPause | MediaControl::Next | MediaControl::Prev => {
+                let player = state
+                    .as_ref()
+                    .and_then(|s| s.lock().ok())
+                    .map(|s| {
+                        if !s.live.music.player.is_empty() {
+                            s.live.music.player.clone()
+                        } else {
+                            s.live.media.player.clone()
+                        }
+                    })
+                    .unwrap_or_default();
+                if !player.is_empty() {
+                    match control {
+                        MediaControl::PlayPause => {
+                            if let Some(s) = state {
+                                crate::toggle_play_optimistic(s, &player);
+                            }
+                            crate::live::media(player, "PlayPause");
+                        }
+                        MediaControl::Next => crate::live::media(player, "Next"),
+                        MediaControl::Prev => crate::live::media(player, "Previous"),
+                        _ => {}
+                    }
+                }
+            }
+            MediaControl::MuteOutput => {
+                if let Some(s) = state {
+                    crate::toggle_mute_optimistic(s, None);
+                }
+                crate::live::toggle_mute(None);
+            }
+            MediaControl::VolumeUp | MediaControl::VolumeDown => {
+                let cur = state
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().map(|g| g.live.volume))
+                    .unwrap_or(50);
+                let next = if matches!(control, MediaControl::VolumeUp) {
+                    (cur + 5).min(100)
+                } else {
+                    cur.saturating_sub(5)
+                };
+                if let Some(s) = state {
+                    crate::set_volume_optimistic(s, None, next);
+                }
+                crate::live::set_volume(None, next);
+            }
+        },
+        DeckAction::SwitchPage { page } => {
+            if let Some(l) = layout {
+                crate::switch_page(l, *page);
+            }
+        }
+        DeckAction::HomeAssistant { entity_id, service } => {
+            ha::trigger(entity_id, service);
+        }
+    }
+}
+
+/// Compute grid column count and uniform single-button height for Home Assistant
+/// tiles so buttons stay large, readable, and touch-friendly on the 2560x720 Edge
+/// (matching HA's default Tile Card grid) instead of packing tiny text into 6 cramped columns.
+fn ha_grid_layout(tile_w: f32, tile_h: f32, n: usize, pad: f32, gap: f32, header_h: f32) -> (usize, f32) {
+    let inner_w = (tile_w - pad * 2.).max(160.);
+    let cols = if inner_w < 520. {
+        1
+    } else if inner_w < 1120. {
+        2
+    } else if inner_w < 1820. {
+        3
+    } else {
+        4
+    };
+    let rows = n.div_ceil(cols).max(1);
+    let avail_h = (tile_h - pad * 2. - header_h - gap).max(68.);
+    let max_per_row = (avail_h - gap * (rows.saturating_sub(1) as f32)) / rows as f32;
+    let btn_h = max_per_row.clamp(72., 138.);
+    (cols, btn_h)
+}
+
+/// Home Assistant live entity grid: spacious single-height Tile Card buttons in
+/// a uniform grid, styled after Home Assistant's default dark theme.
+fn home_assistant(w: &Widget, c: &Ctx, tile: (f32, f32)) -> AnyElement {
+    let status = ha::status();
+    let tiles = &w.settings.ha_tiles;
+    if tiles.is_empty() {
+        let hint = match status {
+            ha::HaStatus::Unconfigured => "Connect Home Assistant in the Home Assistant tab",
+            ha::HaStatus::Error(_) => "Check your Home Assistant connection, then add entities",
+            _ => "Add Home Assistant entities in the widget settings",
+        };
+        return empty(c, w.kind, hint).into_any_element();
+    }
+
+    let pad = (tile.0.min(tile.1) * 0.045).clamp(16., 28.);
+    let gap = 16.;
+    let header_h = 38.;
+    let (cols, btn_h) = ha_grid_layout(tile.0, tile.1, tiles.len(), pad, gap, header_h);
+    let tight = btn_h < 94.;
+    let badge_sz = (btn_h * 0.54).clamp(40., 68.);
+    let icon_sz = (badge_sz * 0.50).clamp(20., 34.);
+    let name_sz = if tight { 20. } else { 25. };
+    let state_sz = if tight { 16. } else { 19. };
+
+    let header = div()
+        .flex_none()
+        .w_full()
+        .h(c.px(header_h))
+        .flex()
+        .items_center()
+        .gap(c.px(10.))
+        .child(Icon::HomeAssistant.el(22. * c.scale, rgb(0x38bdf8)))
+        .child(title(c, "Home Assistant"));
+
+    let mut grid = div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .gap(c.px(gap));
+
+    for chunk in tiles.chunks(cols) {
+        let mut row_el = div()
+            .flex_none()
+            .w_full()
+            .h(c.px(btn_h))
+            .grid()
+            .grid_cols(cols as u16)
+            .gap(c.px(gap));
+        for (i, t) in chunk.iter().enumerate() {
+            let ent = ha::entity(&t.entity_id);
+            let accent = if t.color != 0 {
+                t.color
+            } else if let Some(e) = &ent {
+                e.accent_color()
+            } else {
+                ha::DEFAULT_ACTIVE_COLOR
+            };
+            let is_colored = ent.as_ref().is_some_and(|e| e.is_colored(t.color));
+            let interactive = ent.as_ref().is_some_and(ha::HaEntity::is_interactive);
+            let display_name = if !t.label.trim().is_empty() {
+                t.label.clone()
+            } else if let Some(e) = &ent {
+                e.tile_name().to_string()
+            } else {
+                t.entity_id.clone()
+            };
+            let display_state = ent
+                .as_ref()
+                .map(ha::HaEntity::display_state)
+                .unwrap_or_else(|| "Unavailable".into());
+
+            // Neutral HA Tile Card surface; state color lives on the circular icon badge.
+            let card_bg = rgb(0x1e1f23);
+            let card_hover = rgb(0x282930);
+            let card_border = if is_colored {
+                rgba(0xffffff1a)
+            } else {
+                rgba(0xffffff11)
+            };
+            let badge_bg = if is_colored {
+                tint_surface(0x1e1f23, accent, 0.24)
+            } else {
+                rgba(0xffffff14)
+            };
+            let icon_fg = if is_colored {
+                rgb(accent)
+            } else {
+                rgb(0xa0a1ac)
+            };
+
+            let card_el = div()
+                .id(SharedString::from(format!("ha-{}-{}-{i}", w.id, t.entity_id)))
+                .size_full()
+                .min_w_0()
+                .px(c.px(if tight { 16. } else { 22. }))
+                .rounded(c.px(18.))
+                .bg(card_bg)
+                .border_1()
+                .border_color(card_border)
+                .flex()
+                .items_center()
+                .gap(c.px(if tight { 14. } else { 18. }))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(c.px(badge_sz))
+                        .rounded_full()
+                        .bg(badge_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::ha_entity(
+                            ent.as_ref(),
+                            icon_sz * c.scale,
+                            icon_fg,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .justify_center()
+                        .gap(c.px(3.))
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(c.font(name_sz))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(0xf4f4f7))
+                                .child(display_name),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .truncate()
+                                .text_size(c.font(state_sz))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(rgb(0x9e9fa9))
+                                .child(display_state),
+                        ),
+                );
+
+            let tile_el = if c.interactive && interactive {
+                let entity_id = t.entity_id.clone();
+                card_el
+                    .cursor_pointer()
+                    .hover(move |d| d.bg(card_hover))
+                    .on_click(move |_, window, _| {
+                        ha::trigger(&entity_id, "");
+                        window.refresh();
+                    })
+                    .into_any_element()
+            } else {
+                card_el.into_any_element()
+            };
+            row_el = row_el.child(tile_el);
+        }
+        grid = grid.child(row_el);
+    }
+
+    div()
+        .size_full()
+        .p(c.px(pad))
+        .flex()
+        .flex_col()
+        .gap(c.px(gap))
+        .child(header)
+        .child(grid)
+        .into_any_element()
+}
+
 /// The full widget screen for one page, as shown on the Edge.
 pub fn screen(layout: &Layout, page: usize, c: &Ctx) -> Div {
     let (sw, sh) = screen_size(layout.portrait);
@@ -2550,8 +3264,26 @@ pub fn screen(layout: &Layout, page: usize, c: &Ctx) -> Div {
 #[cfg(test)]
 mod tests {
     use super::{
-        MARQUEE_PAUSE_SECS, fader_percent, fader_strip_metrics, marquee_offset, snap_center,
+        MARQUEE_PAUSE_SECS, deck_layout, fader_percent, fader_strip_metrics, marquee_offset,
+        snap_center,
     };
+
+    #[test]
+    fn stream_deck_keys_are_square_squircles_that_fit() {
+        for tile in [(833., 340.), (833., 700.), (1687., 700.), (2540., 700.)] {
+            for (cols, rows) in [(2, 1), (3, 2), (4, 2), (5, 3), (6, 3), (8, 4)] {
+                let (pad, gap, key_dim, socket_pad, socket_r, cap_r) =
+                    deck_layout(tile, cols, rows);
+                let total_w = cols as f32 * key_dim + (cols - 1) as f32 * gap + pad * 2.;
+                let total_h = rows as f32 * key_dim + (rows - 1) as f32 * gap + pad * 2.;
+                assert!(total_w <= tile.0 + 0.01, "width overflow {total_w} > {}", tile.0);
+                assert!(total_h <= tile.1 + 0.01, "height overflow {total_h} > {}", tile.1);
+                assert!((socket_r / key_dim - 0.24).abs() < 1e-4);
+                assert!(cap_r > 0. && cap_r < socket_r);
+                assert!(socket_pad > 0. && socket_pad < key_dim * 0.2);
+            }
+        }
+    }
 
     #[test]
     fn fader_strip_layers_stay_pixel_aligned() {
@@ -2604,5 +3336,24 @@ mod tests {
         // After a full cycle (pause + (500 + 48) / 40), it returns to the pause.
         let period = MARQUEE_PAUSE_SECS + 548.0 / 40.0;
         assert_eq!(marquee_offset(period + 0.2, 500., 300., 48., 40.), 0.0);
+    }
+
+    #[test]
+    fn ha_grid_keeps_compact_tile_heights() {
+        // Two tiles in an M widget (833x700) sit side by side in a single compact row.
+        let (cols_m, h_m) = super::ha_grid_layout(833., 700., 2, 24., 16., 38.);
+        assert_eq!(cols_m, 2);
+        assert!((72.0..=138.0).contains(&h_m));
+        // L uses 3 columns and XL uses 4 columns matching HA's Quick Controls proportions.
+        let (cols_l, h_l) = super::ha_grid_layout(1687., 700., 3, 24., 16., 38.);
+        assert_eq!(cols_l, 3);
+        assert!((72.0..=138.0).contains(&h_l));
+        let (cols_xl, h_xl) = super::ha_grid_layout(2540., 700., 4, 24., 16., 38.);
+        assert_eq!(cols_xl, 4);
+        assert!((72.0..=138.0).contains(&h_xl));
+        // Dense grids shrink height smoothly to stay within the widget bounds.
+        let (cols_dense, h_dense) = super::ha_grid_layout(833., 700., 16, 24., 16., 38.);
+        assert_eq!(cols_dense, 2);
+        assert!((72.0..138.0).contains(&h_dense));
     }
 }

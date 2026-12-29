@@ -1,9 +1,11 @@
 mod device;
 mod feeds;
+mod ha;
 mod icons;
 mod live;
 mod render;
 mod slider;
+mod theme;
 mod touch;
 mod ui;
 mod widgets;
@@ -20,6 +22,7 @@ use std::{
     collections::HashMap,
     fs,
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::PathBuf,
     process::{Command, Stdio},
     rc::Rc,
@@ -42,6 +45,8 @@ struct Config {
     lock: bool,
     schedule: bool,
     layout: Layout,
+    home_assistant: ha::HaConfig,
+    ui_theme: theme::Mode,
 }
 fn path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
@@ -88,6 +93,7 @@ impl Config {
         fs::create_dir_all(p.parent().unwrap())?;
         let t = p.with_extension(format!("{}.tmp", std::process::id()));
         fs::write(&t, serde_json::to_vec_pretty(self)?)?;
+        let _ = fs::set_permissions(&t, fs::Permissions::from_mode(0o600));
         fs::rename(t, p)
     }
 }
@@ -584,12 +590,22 @@ enum Edit {
     Channel,
     Wallpaper,
     Apps,
+    HaUrl,
+    HaToken,
+    HaSearch,
+    HaManualEntity,
+    DeckLabel,
+    DeckCommand,
+    DeckUrl,
+    DeckHaEntity,
+    DeckHaService,
 }
 #[derive(Clone, Copy)]
 enum PickTarget {
     Image(u64),
     Gallery(u64),
     Wallpaper,
+    DeckIcon(u64, usize),
 }
 
 struct Panel {
@@ -597,6 +613,7 @@ struct Panel {
     layout: Layout,
     state: State,
     seen_version: u64,
+    seen_ha_version: u64,
     last_minute: u32,
     last_second: u32,
     /// Pending debounce for text edits: saved once typing pauses.
@@ -607,6 +624,15 @@ struct Panel {
     cfg_checked: Instant,
     /// Preview bounds, set by the screen preview canvas each frame.
     preview: Rc<Cell<Bounds<Pixels>>>,
+    /// Per-pill bounds of the page tabs, updated each frame for drag-to-reorder.
+    page_pill_bounds: Rc<std::cell::RefCell<Vec<Bounds<Pixels>>>>,
+    /// Page index currently pressed/dragged in the page switcher bar.
+    drag_page: Option<usize>,
+    drag_page_origin: Point<Pixels>,
+    drag_page_cursor: Point<Pixels>,
+    drag_page_moved: bool,
+    /// Insertion gap (`0..=pages.len()`) under the pointer while dragging a page.
+    drag_page_gap: Option<usize>,
     /// Widget being dragged to a new slot, and the slot under the pointer.
     moving: Option<u64>,
     move_target: Option<usize>,
@@ -616,8 +642,31 @@ struct Panel {
     tab: usize,
     wpage: usize,
     sel: Option<u64>,
+    deck_key: usize,
     editing: Option<Edit>,
+    /// True when the entire active text field is selected (Ctrl+A or double-click).
+    edit_all: bool,
+    /// Caret position in characters within the active text field.
+    edit_cursor: usize,
     app_query: String,
+    ha_query: String,
+    ha_manual: String,
+    ha_show_token: bool,
+    ha_test_tx: Sender<Result<usize, String>>,
+    ha_test_rx: Receiver<Result<usize, String>>,
+    ha_testing: bool,
+    ha_discover_tx: Sender<Vec<ha::DiscoveredHa>>,
+    ha_discover_rx: Receiver<Vec<ha::DiscoveredHa>>,
+    ha_discovering: bool,
+    ha_discover_done: bool,
+    ha_discovered: Vec<ha::DiscoveredHa>,
+    ha_picker_scroll: UniformListScrollHandle,
+    ha_tab_scroll: UniformListScrollHandle,
+    app_picker_scroll: UniformListScrollHandle,
+    /// Cached filtered HA entities for the widget picker: (ha_version, query, assigned_hash, items).
+    ha_picker_cache: std::cell::RefCell<(u64, String, u64, Arc<Vec<ha::HaEntity>>)>,
+    /// Cached filtered HA entities for the HA tab browser: (ha_version, query, items).
+    ha_tab_cache: std::cell::RefCell<(u64, String, Arc<Vec<ha::HaEntity>>)>,
     focus: FocusHandle,
     pick_tx: Sender<(PickTarget, String)>,
     pick_rx: Receiver<(PickTarget, String)>,
@@ -653,6 +702,8 @@ impl Panel {
         let (send, actions) = channel();
         let tray = Tray(send).spawn().map_err(|e| eprintln!("{e}")).ok();
         let (pick_tx, pick_rx) = channel();
+        let (ha_test_tx, ha_test_rx) = channel();
+        let (ha_discover_tx, ha_discover_rx) = channel();
         let state: State = Arc::new(Mutex::new(Shared::default()));
         sampler(state.clone());
         cx.spawn(async move |this, cx| {
@@ -808,8 +859,36 @@ impl Panel {
                                     }
                                 }
                                 PickTarget::Wallpaper => s.layout.wallpaper = path,
+                                PickTarget::DeckIcon(id, idx) => {
+                                    if let Some(w) = s.layout.widget_mut(id) {
+                                        w.settings.deck_slot_mut(idx).icon = Some(path);
+                                    }
+                                }
                             }
                             s.save();
+                            need = true;
+                        }
+                        while let Ok(res) = s.ha_test_rx.try_recv() {
+                            s.ha_testing = false;
+                            s.msg = match res {
+                                Ok(n) => format!("Home Assistant connected ({n} entities)"),
+                                Err(e) => format!("Home Assistant: {e}"),
+                            };
+                            need = true;
+                        }
+                        while let Ok(found) = s.ha_discover_rx.try_recv() {
+                            s.ha_discovering = false;
+                            s.ha_discover_done = true;
+                            let count = found.len();
+                            s.ha_discovered = found;
+                            s.msg = if count == 0 {
+                                "No Home Assistant instances found on Tailscale or local network"
+                                    .into()
+                            } else if count == 1 {
+                                "Found 1 Home Assistant instance".into()
+                            } else {
+                                format!("Found {count} Home Assistant instances")
+                            };
                             need = true;
                         }
                         // Adopt layout changes made elsewhere, such as a page swipe on
@@ -826,6 +905,15 @@ impl Panel {
                                     let page = s.layout.active_page.min(s.layout.pages.len() - 1);
                                     s.wpage = page;
                                     s.select(None);
+                                    need = true;
+                                }
+                                let editing_ha = matches!(
+                                    s.editing,
+                                    Some(Edit::HaUrl | Edit::HaToken)
+                                ) || s.edit_pending;
+                                if !editing_ha && disk.home_assistant != s.cfg.home_assistant {
+                                    s.cfg.home_assistant = disk.home_assistant;
+                                    ha::configure(s.cfg.home_assistant.clone());
                                     need = true;
                                 }
                             }
@@ -853,6 +941,13 @@ impl Panel {
                             .unwrap_or((0, false));
                         if version != s.seen_version {
                             s.seen_version = version;
+                            if s.needs_live_redraw() {
+                                need = true;
+                            }
+                        }
+                        let hv = ha::version();
+                        if hv != s.seen_ha_version {
+                            s.seen_ha_version = hv;
                             need = true;
                         }
                         let now = Local::now();
@@ -904,6 +999,7 @@ impl Panel {
         .detach();
         let cached = Cached::load();
         let cfg = Config::load();
+        ha::configure(cfg.home_assistant.clone());
         let layout = cfg.layout.clone();
         let layout_page = layout.active_page.min(layout.pages.len().saturating_sub(1));
         let mut panel = Self {
@@ -911,6 +1007,7 @@ impl Panel {
             layout,
             state,
             seen_version: 0,
+            seen_ha_version: ha::version(),
             last_minute: 0,
             last_second: 0,
             edit_pending: false,
@@ -918,6 +1015,12 @@ impl Panel {
             cfg_mtime: fs::metadata(path()).and_then(|m| m.modified()).ok(),
             cfg_checked: Instant::now(),
             preview: Rc::new(Cell::new(Bounds::default())),
+            page_pill_bounds: Rc::new(std::cell::RefCell::new(Vec::new())),
+            drag_page: None,
+            drag_page_origin: Point::default(),
+            drag_page_cursor: Point::default(),
+            drag_page_moved: false,
+            drag_page_gap: None,
             moving: None,
             move_target: None,
             placing: None,
@@ -925,8 +1028,27 @@ impl Panel {
             tab: 0,
             wpage: layout_page,
             sel: None,
+            deck_key: 0,
             editing: None,
+            edit_all: false,
+            edit_cursor: 0,
             app_query: String::new(),
+            ha_query: String::new(),
+            ha_manual: String::new(),
+            ha_show_token: false,
+            ha_test_tx,
+            ha_test_rx,
+            ha_testing: false,
+            ha_discover_tx,
+            ha_discover_rx,
+            ha_discovering: false,
+            ha_discover_done: false,
+            ha_discovered: Vec::new(),
+            ha_picker_scroll: UniformListScrollHandle::new(),
+            ha_tab_scroll: UniformListScrollHandle::new(),
+            app_picker_scroll: UniformListScrollHandle::new(),
+            ha_picker_cache: std::cell::RefCell::new((0, String::new(), 0, Arc::new(Vec::new()))),
+            ha_tab_cache: std::cell::RefCell::new((0, String::new(), Arc::new(Vec::new()))),
             focus: cx.focus_handle(),
             pick_tx,
             pick_rx,
@@ -1016,9 +1138,40 @@ impl Panel {
     /// Write the current widget layout into the configuration file.
     fn save(&mut self) {
         self.cfg.layout = self.layout.clone();
+        ha::configure(self.cfg.home_assistant.clone());
         if self.cfg.save().is_err() {
             self.msg = "Unable to save configuration".into();
+        } else {
+            self.cfg_mtime = fs::metadata(path()).and_then(|m| m.modified()).ok();
         }
+    }
+    fn format_ha_url(&mut self) {
+        let normalized = ha::normalize_url(&self.cfg.home_assistant.url);
+        if normalized != self.cfg.home_assistant.url {
+            self.cfg.home_assistant.url = normalized;
+        }
+    }
+    fn test_ha(&mut self) {
+        self.format_ha_url();
+        self.save();
+        let cfg = self.cfg.home_assistant.clone();
+        self.ha_testing = true;
+        self.msg = "Testing Home Assistant connection…".into();
+        let tx = self.ha_test_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(ha::test_connection(cfg));
+        });
+    }
+    fn discover_ha(&mut self) {
+        if self.ha_discovering {
+            return;
+        }
+        self.ha_discovering = true;
+        self.msg = "Scanning Tailscale and local network for Home Assistant…".into();
+        let tx = self.ha_discover_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(ha::discover());
+        });
     }
     fn sync_edge(&mut self) {
         if self.layout.show {
@@ -1066,58 +1219,366 @@ impl Panel {
             cx.notify();
         }
     }
+    fn edit_target_for(&mut self, edit: Edit) -> Option<&mut String> {
+        match edit {
+            Edit::Wallpaper => Some(&mut self.layout.wallpaper),
+            Edit::Apps => Some(&mut self.app_query),
+            Edit::HaUrl => Some(&mut self.cfg.home_assistant.url),
+            Edit::HaToken => Some(&mut self.cfg.home_assistant.token),
+            Edit::HaSearch => Some(&mut self.ha_query),
+            Edit::HaManualEntity => Some(&mut self.ha_manual),
+            Edit::Path => Some(&mut self.layout.widget_mut(self.sel?)?.settings.path),
+            Edit::Channel => Some(&mut self.layout.widget_mut(self.sel?)?.settings.channel),
+            Edit::DeckLabel => {
+                let idx = self.deck_key;
+                Some(&mut self.layout.widget_mut(self.sel?)?.settings.deck_slot_mut(idx).label)
+            }
+            Edit::DeckCommand => {
+                let idx = self.deck_key;
+                let key = self.layout.widget_mut(self.sel?)?.settings.deck_slot_mut(idx);
+                if let widgets::DeckAction::Command { command } = &mut key.action {
+                    Some(command)
+                } else {
+                    None
+                }
+            }
+            Edit::DeckUrl => {
+                let idx = self.deck_key;
+                let key = self.layout.widget_mut(self.sel?)?.settings.deck_slot_mut(idx);
+                if let widgets::DeckAction::Url { url } = &mut key.action {
+                    Some(url)
+                } else {
+                    None
+                }
+            }
+            Edit::DeckHaEntity => {
+                let idx = self.deck_key;
+                let key = self.layout.widget_mut(self.sel?)?.settings.deck_slot_mut(idx);
+                if let widgets::DeckAction::HomeAssistant { entity_id, .. } = &mut key.action {
+                    Some(entity_id)
+                } else {
+                    None
+                }
+            }
+            Edit::DeckHaService => {
+                let idx = self.deck_key;
+                let key = self.layout.widget_mut(self.sel?)?.settings.deck_slot_mut(idx);
+                if let widgets::DeckAction::HomeAssistant { service, .. } = &mut key.action {
+                    Some(service)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+    fn edit_target(&mut self) -> Option<&mut String> {
+        self.edit_target_for(self.editing?)
+    }
+    fn edit_value(&mut self) -> Option<String> {
+        self.edit_target().map(|s| s.clone())
+    }
     fn edit_push(&mut self, t: &str) {
-        match self.editing {
-            Some(Edit::Wallpaper) => self.layout.wallpaper.push_str(t),
-            Some(Edit::Apps) => self.app_query.push_str(t),
-            Some(Edit::Path) => {
-                if let Some(id) = self.sel
-                    && let Some(w) = self.layout.widget_mut(id)
-                {
-                    w.settings.path.push_str(t);
-                }
-            }
-            Some(Edit::Channel) => {
-                if let Some(id) = self.sel
-                    && let Some(w) = self.layout.widget_mut(id)
-                {
-                    w.settings.channel.push_str(t);
-                }
-            }
-            None => return,
+        let replace = self.edit_all;
+        self.edit_all = false;
+        let cursor = self.edit_cursor;
+        let Some(field) = self.edit_target() else {
+            return;
+        };
+        if replace {
+            field.clear();
+            field.push_str(t);
+            self.edit_cursor = field.chars().count();
+        } else {
+            let len = field.chars().count();
+            let pos = cursor.min(len);
+            let byte_idx = char_to_byte_idx(field, pos);
+            field.insert_str(byte_idx, t);
+            self.edit_cursor = pos + t.chars().count();
         }
         self.editing_changed();
     }
     fn edit_backspace(&mut self) {
-        match self.editing {
-            Some(Edit::Wallpaper) => {
-                self.layout.wallpaper.pop();
+        let clear_all = self.edit_all;
+        self.edit_all = false;
+        let cursor = self.edit_cursor;
+        let Some(field) = self.edit_target() else {
+            return;
+        };
+        if clear_all {
+            field.clear();
+            self.edit_cursor = 0;
+        } else {
+            let len = field.chars().count();
+            let pos = cursor.min(len);
+            if pos > 0 {
+                let start = char_to_byte_idx(field, pos - 1);
+                let end = char_to_byte_idx(field, pos);
+                field.replace_range(start..end, "");
+                self.edit_cursor = pos - 1;
             }
-            Some(Edit::Apps) => {
-                self.app_query.pop();
-            }
-            Some(Edit::Path) => {
-                if let Some(id) = self.sel
-                    && let Some(w) = self.layout.widget_mut(id)
-                {
-                    w.settings.path.pop();
-                }
-            }
-            Some(Edit::Channel) => {
-                if let Some(id) = self.sel
-                    && let Some(w) = self.layout.widget_mut(id)
-                {
-                    w.settings.channel.pop();
-                }
-            }
-            None => return,
         }
         self.editing_changed();
     }
+    fn edit_delete(&mut self) {
+        let clear_all = self.edit_all;
+        self.edit_all = false;
+        let cursor = self.edit_cursor;
+        let Some(field) = self.edit_target() else {
+            return;
+        };
+        if clear_all {
+            field.clear();
+            self.edit_cursor = 0;
+        } else {
+            let len = field.chars().count();
+            let pos = cursor.min(len);
+            if pos < len {
+                let start = char_to_byte_idx(field, pos);
+                let end = char_to_byte_idx(field, pos + 1);
+                field.replace_range(start..end, "");
+                self.edit_cursor = pos;
+            }
+        }
+        self.editing_changed();
+    }
+    fn edit_delete_word(&mut self) {
+        let clear_all = self.edit_all;
+        self.edit_all = false;
+        let cursor = self.edit_cursor;
+        let Some(field) = self.edit_target() else {
+            return;
+        };
+        if clear_all {
+            field.clear();
+            self.edit_cursor = 0;
+        } else {
+            let chars: Vec<char> = field.chars().collect();
+            let mut pos = cursor.min(chars.len());
+            let end_pos = pos;
+            while pos > 0 && chars[pos - 1].is_whitespace() {
+                pos -= 1;
+            }
+            while pos > 0 && !chars[pos - 1].is_whitespace() && chars[pos - 1] != '.' && chars[pos - 1] != '_' && chars[pos - 1] != '/' {
+                pos -= 1;
+            }
+            if pos == end_pos && pos > 0 {
+                pos -= 1;
+            }
+            if pos < end_pos {
+                let start = char_to_byte_idx(field, pos);
+                let end = char_to_byte_idx(field, end_pos);
+                field.replace_range(start..end, "");
+                self.edit_cursor = pos;
+            }
+        }
+        self.editing_changed();
+    }
+    fn edit_move_cursor(&mut self, delta: isize, to_edge: Option<bool>) {
+        let len = self.edit_target().map(|f| f.chars().count()).unwrap_or(0);
+        if self.edit_all {
+            self.edit_all = false;
+            self.edit_cursor = match to_edge {
+                Some(false) => 0,
+                Some(true) => len,
+                None if delta < 0 => 0,
+                None => len,
+            };
+            return;
+        }
+        self.edit_cursor = match to_edge {
+            Some(false) => 0,
+            Some(true) => len,
+            None => self.edit_cursor.min(len).saturating_add_signed(delta).min(len),
+        };
+    }
+    fn edit_clear(&mut self) {
+        self.edit_all = false;
+        self.edit_cursor = 0;
+        let Some(field) = self.edit_target() else {
+            return;
+        };
+        field.clear();
+        self.editing_changed();
+    }
+    fn start_editing(&mut self, edit: Edit, select_all: bool) {
+        if self.editing == Some(Edit::HaUrl) && edit != Edit::HaUrl {
+            self.format_ha_url();
+        }
+        let len = self.edit_target_for(edit).map(|f| f.chars().count()).unwrap_or(0);
+        if self.editing == Some(edit) && select_all {
+            self.edit_all = true;
+            self.edit_cursor = len;
+        } else {
+            self.editing = Some(edit);
+            self.edit_all = select_all;
+            self.edit_cursor = len;
+        }
+    }
+    /// Ends active text editing. Returns true when a persisted field was being edited.
+    fn finish_editing(&mut self) -> bool {
+        let was_persisted = self.editing.is_some_and(|e| {
+            !matches!(e, Edit::Apps | Edit::HaSearch | Edit::HaManualEntity)
+        });
+        if self.editing == Some(Edit::HaUrl) {
+            self.format_ha_url();
+        }
+        self.editing = None;
+        self.edit_all = false;
+        self.edit_cursor = 0;
+        self.edit_pending = false;
+        self.edit_at = None;
+        was_persisted
+    }
+    fn request_paste(&mut self, target: Edit, replace_all: bool, cx: &mut Context<Self>) {
+        let replace = replace_all || (self.editing == Some(target) && self.edit_all);
+        cx.spawn(async move |this, cx| {
+            let clip = cx
+                .background_executor()
+                .spawn(async move { read_clipboard_nonblocking() })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                let raw = match clip {
+                    ClipRead::Text(t) => Some(t),
+                    ClipRead::Empty => None,
+                    ClipRead::Unavailable => cx.read_from_clipboard().and_then(|i| i.text()),
+                };
+                let Some(raw) = raw else {
+                    return;
+                };
+                let mut clean: String = raw.chars().filter(|c| !c.is_control()).collect();
+                if matches!(target, Edit::HaUrl | Edit::HaToken) {
+                    clean = clean.trim().to_string();
+                }
+                if clean.is_empty() {
+                    return;
+                }
+                let cursor = if s.editing == Some(target) {
+                    s.edit_cursor
+                } else {
+                    usize::MAX
+                };
+                s.edit_all = false;
+                let Some(field) = s.edit_target_for(target) else {
+                    return;
+                };
+                if replace {
+                    field.clear();
+                    field.push_str(&clean);
+                    s.edit_cursor = field.chars().count();
+                } else {
+                    let pos = cursor.min(field.chars().count());
+                    let byte_idx = char_to_byte_idx(field, pos);
+                    field.insert_str(byte_idx, &clean);
+                    s.edit_cursor = pos + clean.chars().count();
+                }
+                if target == Edit::HaUrl {
+                    s.format_ha_url();
+                    s.edit_cursor = s.cfg.home_assistant.url.chars().count();
+                    s.msg = format!("Server URL set to {}", s.cfg.home_assistant.url);
+                } else if target == Edit::HaToken {
+                    s.msg = "Token pasted from clipboard".into();
+                }
+                if !matches!(target, Edit::Apps | Edit::HaSearch | Edit::HaManualEntity) {
+                    s.edit_pending = false;
+                    s.edit_at = None;
+                    s.save();
+                    s.sync_edge();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
     fn editing_changed(&mut self) {
+        if matches!(
+            self.editing,
+            Some(Edit::Apps | Edit::HaSearch | Edit::HaManualEntity)
+        ) {
+            return;
+        }
         // Typing can arrive many times a second; the tick loop flushes once it pauses.
         self.edit_pending = true;
         self.edit_at = Some(Instant::now());
+    }
+    /// Whether the currently visible control view displays live media, volume, or sensor data.
+    /// Avoiding redraws on 100ms media/sensor ticks while on unrelated tabs or pages keeps
+    /// scrolling and typing locked at 120fps with near-zero idle CPU.
+    fn needs_live_redraw(&self) -> bool {
+        if self.tab != 0 {
+            return false;
+        }
+        let page = self.wpage.min(self.layout.pages.len().saturating_sub(1));
+        self.layout.pages.get(page).is_some_and(|p| {
+            p.widgets.iter().any(|w| {
+                matches!(
+                    w.kind,
+                    Kind::Media
+                        | Kind::VolumeControl
+                        | Kind::VolumeFaders
+                        | Kind::SensorChart
+                        | Kind::TwoSensors
+                        | Kind::StreamDeck
+                        | Kind::Notifications
+                        | Kind::TwitchChat
+                )
+            })
+        })
+    }
+    /// Return cached filtered Home Assistant entities for the widget entity picker,
+    /// avoiding per-frame cloning and lowercasing during 120fps scrolling.
+    fn filtered_ha_picker(&self, assigned: &[widgets::HaTile]) -> Arc<Vec<ha::HaEntity>> {
+        use std::hash::{Hash, Hasher};
+        let ver = ha::version();
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for t in assigned {
+            t.entity_id.hash(&mut hasher);
+        }
+        let assigned_hash = hasher.finish();
+        {
+            let cache = self.ha_picker_cache.borrow();
+            if cache.0 == ver && cache.1 == self.ha_query && cache.2 == assigned_hash {
+                return Arc::clone(&cache.3);
+            }
+        }
+        let all = ha::entities();
+        let query = self.ha_query.trim().to_lowercase();
+        let assigned_set: std::collections::HashSet<&str> =
+            assigned.iter().map(|t| t.entity_id.as_str()).collect();
+        let filtered: Vec<ha::HaEntity> = all
+            .iter()
+            .filter(|e| !assigned_set.contains(e.entity_id.as_str()))
+            .filter(|e| query.is_empty() || e.search_key.contains(&query))
+            .cloned()
+            .collect();
+        let arc = Arc::new(filtered);
+        *self.ha_picker_cache.borrow_mut() =
+            (ver, self.ha_query.clone(), assigned_hash, Arc::clone(&arc));
+        arc
+    }
+    /// Return cached filtered Home Assistant entities for the Home Assistant tab browser.
+    fn filtered_ha_tab(&self) -> (usize, Arc<Vec<ha::HaEntity>>) {
+        let all = ha::entities();
+        let total = all.len();
+        let ver = ha::version();
+        {
+            let cache = self.ha_tab_cache.borrow();
+            if cache.0 == ver && cache.1 == self.ha_query {
+                return (total, Arc::clone(&cache.2));
+            }
+        }
+        let query = self.ha_query.trim().to_lowercase();
+        let arc = if query.is_empty() {
+            all
+        } else {
+            Arc::new(
+                all.iter()
+                    .filter(|e| e.search_key.contains(&query))
+                    .cloned()
+                    .collect(),
+            )
+        };
+        *self.ha_tab_cache.borrow_mut() = (ver, self.ha_query.clone(), Arc::clone(&arc));
+        (total, arc)
     }
     /// Whether any configured widget draws a clock with a seconds indicator.
     fn clock_seconds(&self) -> bool {
@@ -1128,6 +1589,64 @@ impl Panel {
             .iter()
             .flat_map(|p| p.widgets.iter())
             .any(|w| is_clock(w.kind) && w.settings.seconds)
+    }
+    /// Clear any in-progress page tab drag state.
+    fn clear_page_drag(&mut self) {
+        self.drag_page = None;
+        self.drag_page_moved = false;
+        self.drag_page_gap = None;
+    }
+    /// Compute the page insertion gap (`0..=pages.len()`) under `position`, or
+    /// `None` if the pointer has moved far away from the page bar vertically.
+    fn page_drop_gap(&self, position: Point<Pixels>) -> Option<usize> {
+        let bounds = self.page_pill_bounds.borrow();
+        if bounds.is_empty() {
+            return None;
+        }
+        let mut min_y = px(f32::INFINITY);
+        let mut max_y = px(f32::NEG_INFINITY);
+        for b in bounds.iter() {
+            if b.size.width > px(0.) && b.size.height > px(0.) {
+                if b.origin.y < min_y {
+                    min_y = b.origin.y;
+                }
+                let bottom = b.origin.y + b.size.height;
+                if bottom > max_y {
+                    max_y = bottom;
+                }
+            }
+        }
+        if min_y > max_y {
+            return None;
+        }
+        if position.y < min_y - px(120.) || position.y > max_y + px(120.) {
+            return None;
+        }
+        for (i, b) in bounds.iter().enumerate() {
+            let mid_x = b.origin.x + b.size.width / 2.;
+            if position.x < mid_x {
+                return Some(i);
+            }
+        }
+        Some(bounds.len())
+    }
+    /// Complete a page tab reorder drag from `from` to `gap`.
+    fn drop_page(&mut self, from: usize, gap: Option<usize>) {
+        let Some(gap) = gap else { return };
+        let Some(to) = widgets::Layout::gap_to_target(from, gap, self.layout.pages.len()) else {
+            return;
+        };
+        let was_active = self.wpage == from;
+        if let Some(new_idx) = self.layout.move_page(from, to) {
+            self.wpage = new_idx;
+            self.layout.active_page = new_idx;
+            if !was_active {
+                self.select(None);
+            }
+            self.save();
+            self.sync_edge();
+            self.msg = format!("Moved Page {} to Page {}", from + 1, new_idx + 1);
+        }
     }
     /// Move the dragged widget to the slot under the pointer, if that spot fits.
     fn drop_widget(&mut self) {
@@ -1243,12 +1762,15 @@ impl Panel {
         Some(&self.layout.pages[p].widgets[i])
     }
     fn select(&mut self, id: Option<u64>) {
+        self.finish_editing();
         self.sel = id;
-        self.editing = None;
+        self.deck_key = 0;
+        self.ha_manual.clear();
         self.moving = None;
         self.move_target = None;
         self.placing = None;
         self.place_target = None;
+        self.clear_page_drag();
     }
     fn browse(&mut self, target: PickTarget, title: &'static str, dir: bool) {
         let tx = self.pick_tx.clone();
@@ -1297,6 +1819,31 @@ fn edge_display(cx: &App) -> Option<Rc<dyn PlatformDisplay>> {
         let (long, short) = (w.max(h), w.min(h));
         (long / short - 2560. / 720.).abs() < 0.06
     })
+}
+
+/// Jump directly to a specific Edge page (0-indexed) and persist it.
+pub(crate) fn switch_page(layout: &Arc<Mutex<Layout>>, target: usize) -> bool {
+    let next = {
+        let Ok(mut l) = layout.lock() else {
+            return false;
+        };
+        let n = l.pages.len();
+        if n == 0 {
+            return false;
+        }
+        let next = target.min(n - 1);
+        if l.active_page == next {
+            return false;
+        }
+        l.active_page = next;
+        next
+    };
+    let mut cfg = Config::load();
+    if cfg.layout.active_page != next {
+        cfg.layout.active_page = next;
+        let _ = cfg.save();
+    }
+    true
 }
 
 /// Switch the shown page on the Edge by one step and persist it.
@@ -1407,6 +1954,7 @@ struct EdgeApp {
     state: State,
     layout: Arc<Mutex<Layout>>,
     seen_version: u64,
+    seen_ha_version: u64,
     last_minute: u32,
     last_second: u32,
 }
@@ -1439,6 +1987,7 @@ impl EdgeApp {
                         if m != cfg_mtime {
                             cfg_mtime = m;
                             let cfg = Config::load();
+                            ha::configure(cfg.home_assistant);
                             if !cfg.layout.show {
                                 let _ = fs::remove_file(live::cache_dir().join("edge.pid"));
                                 cx.quit();
@@ -1459,6 +2008,11 @@ impl EdgeApp {
                         .unwrap_or_default();
                     if version != v.seen_version {
                         v.seen_version = version;
+                        refresh = true;
+                    }
+                    let hv = ha::version();
+                    if hv != v.seen_ha_version {
+                        v.seen_ha_version = hv;
                         refresh = true;
                     }
                     let now = Local::now();
@@ -1528,6 +2082,7 @@ impl EdgeApp {
             state,
             layout,
             seen_version: 0,
+            seen_ha_version: ha::version(),
             last_minute: 0,
             last_second: 0,
         }
@@ -1571,6 +2126,7 @@ impl Render for EdgeApp {
             interactive: true,
             now: Local::now(),
             state: Some(self.state.clone()),
+            layout: Some(self.layout.clone()),
         };
         div().size_full().child(render::screen(&layout, page, &c))
     }
@@ -1652,6 +2208,7 @@ fn edge_main() {
         let _ = fs::remove_file(&pidfile);
         return;
     }
+    ha::configure(cfg.home_assistant.clone());
     let state: State = Arc::new(Mutex::new(Shared::default()));
     sampler(state.clone());
     let layout = Arc::new(Mutex::new(cfg.layout));
@@ -1688,6 +2245,78 @@ fn edge_main() {
             .detach();
         }
     });
+}
+
+enum ClipRead {
+    Text(String),
+    Empty,
+    Unavailable,
+}
+
+fn read_clipboard_nonblocking() -> ClipRead {
+    let run = |prog: &str, args: &[&str]| -> ClipRead {
+        let mut child = match Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => return ClipRead::Unavailable,
+        };
+        // Drain stdout on a dedicated thread so large/binary offers can never fill the
+        // pipe buffer and deadlock `try_wait`.
+        let out_handle = child.stdout.take().map(|out| {
+            thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = out.take(64 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let buf = out_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    if !status.success() {
+                        return ClipRead::Empty;
+                    }
+                    return match String::from_utf8(buf) {
+                        Ok(s) if !s.is_empty() => ClipRead::Text(s),
+                        _ => ClipRead::Empty,
+                    };
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return ClipRead::Empty;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return ClipRead::Empty,
+            }
+        }
+    };
+
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        match run("wl-paste", &["--no-newline"]) {
+            ClipRead::Text(t) => return ClipRead::Text(t),
+            ClipRead::Unavailable => {}
+            ClipRead::Empty => return ClipRead::Unavailable,
+        }
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        match run("xclip", &["-o", "-selection", "clipboard"]) {
+            ClipRead::Unavailable => {}
+            other => return other,
+        }
+    }
+    ClipRead::Unavailable
 }
 
 fn main() {
@@ -1831,6 +2460,111 @@ fn main() {
     let _ = fs::remove_file(&pidfile);
 }
 
+fn char_to_byte_idx(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+impl EntityInputHandler for Panel {
+    fn text_for_range(
+        &mut self,
+        range_utf16: std::ops::Range<usize>,
+        adjusted_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let text = self.edit_target()?.clone();
+        let utf16_len: usize = text.encode_utf16().count();
+        let start = range_utf16.start.min(utf16_len);
+        let end = range_utf16.end.min(utf16_len);
+        *adjusted_range = Some(start..end);
+        let units: Vec<u16> = text.encode_utf16().skip(start).take(end.saturating_sub(start)).collect();
+        String::from_utf16(&units).ok()
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let edit_all = self.edit_all;
+        let cursor = self.edit_cursor;
+        let text = self.edit_target()?;
+        let utf16_len: usize = text.encode_utf16().count();
+        let range = if edit_all {
+            0..utf16_len
+        } else {
+            let pos_utf16: usize = text.chars().take(cursor).map(char::len_utf16).sum();
+            pos_utf16..pos_utf16
+        };
+        Some(UTF16Selection {
+            range,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        _range_utf16: Option<std::ops::Range<usize>>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing.is_none() || text.is_empty() {
+            return;
+        }
+        let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+        if !clean.is_empty() {
+            self.edit_push(&clean);
+            window.refresh();
+            cx.notify();
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<std::ops::Range<usize>>,
+        new_text: &str,
+        _new_selected_range: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_text_in_range(range_utf16, new_text, window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range_utf16: std::ops::Range<usize>,
+        element_bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        Some(element_bounds)
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.edit_target().map(|s| s.encode_utf16().count())
+    }
+}
+
 /// Open the control window for the long-lived panel entity. Closing the window
 /// does not quit the app: with `QuitMode::Explicit` it is hidden to the tray,
 /// and the same panel is shown again when the tray or a second launch asks.
@@ -1849,9 +2583,12 @@ fn open_control_window(cx: &mut App, panel: Entity<Panel>) {
         },
         move |w, cx| {
             w.set_window_title("Xeneon Edge");
+            let focus = panel.read(cx).focus.clone();
+            w.focus(&focus, cx);
             let weak = panel.downgrade();
             w.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |s, cx| {
+                    s.finish_editing();
                     if s.syncing && !s.busy && !s.closing {
                         s.closing = true;
                         s.msg = "Finishing display update…".into();

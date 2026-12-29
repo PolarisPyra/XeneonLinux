@@ -26,14 +26,18 @@ pub enum Kind {
     FlipClock,
     AnalogClock,
     TwoSensors,
+    StreamDeck,
+    HomeAssistant,
 }
 
 /// Widget catalog in iCUE's panel order.
-pub const CATALOG: [Kind; 15] = [
+pub const CATALOG: [Kind; 17] = [
     Kind::ImageVideo,
     Kind::Gallery,
     Kind::IFrame,
     Kind::LaunchApp,
+    Kind::StreamDeck,
+    Kind::HomeAssistant,
     Kind::TwitchChat,
     Kind::YouTube,
     Kind::SensorChart,
@@ -65,6 +69,8 @@ impl Kind {
             Kind::FlipClock => "Flip Clock",
             Kind::AnalogClock => "Analog Clock",
             Kind::TwoSensors => "2 Sensors",
+            Kind::StreamDeck => "Stream Deck",
+            Kind::HomeAssistant => "Home Assistant",
         }
     }
     pub fn info(self) -> &'static str {
@@ -86,6 +92,12 @@ impl Kind {
             Kind::FlipClock => "Split-flap style time display.",
             Kind::AnalogClock => "Classic analog clock face.",
             Kind::TwoSensors => "Two sensors side by side as gauges.",
+            Kind::StreamDeck => {
+                "Elgato-style grid of customizable keys for apps, commands, URLs, media, pages, and Home Assistant."
+            }
+            Kind::HomeAssistant => {
+                "Control lights, switches, scenes, scripts, and monitor live sensors from Home Assistant."
+            }
         }
     }
     /// Whether the widget fills the whole Edge screen with no inset or rounded
@@ -95,11 +107,13 @@ impl Kind {
     }
     pub fn default_size(self) -> Size {
         match self {
+            Kind::StreamDeck => Size::L,
             Kind::Media
             | Kind::TwitchChat
             | Kind::VolumeControl
             | Kind::VolumeFaders
-            | Kind::Notifications => Size::M,
+            | Kind::Notifications
+            | Kind::HomeAssistant => Size::M,
             _ => Size::S,
         }
     }
@@ -197,6 +211,115 @@ pub struct App {
     pub icon: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum MediaControl {
+    #[default]
+    PlayPause,
+    Next,
+    Prev,
+    MuteOutput,
+    VolumeUp,
+    VolumeDown,
+}
+
+pub const MEDIA_CONTROLS: [MediaControl; 6] = [
+    MediaControl::PlayPause,
+    MediaControl::Prev,
+    MediaControl::Next,
+    MediaControl::MuteOutput,
+    MediaControl::VolumeUp,
+    MediaControl::VolumeDown,
+];
+
+impl MediaControl {
+    pub fn name(self) -> &'static str {
+        match self {
+            MediaControl::PlayPause => "Play / Pause",
+            MediaControl::Prev => "Previous",
+            MediaControl::Next => "Next",
+            MediaControl::MuteOutput => "Mute Output",
+            MediaControl::VolumeUp => "Volume +5%",
+            MediaControl::VolumeDown => "Volume -5%",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DeckAction {
+    #[default]
+    None,
+    LaunchApp {
+        id: String,
+        #[serde(default)]
+        app_icon: Option<String>,
+    },
+    Command {
+        command: String,
+    },
+    Url {
+        url: String,
+    },
+    Media {
+        control: MediaControl,
+    },
+    SwitchPage {
+        page: usize,
+    },
+    HomeAssistant {
+        entity_id: String,
+        #[serde(default)]
+        service: String,
+    },
+}
+
+impl DeckAction {
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            DeckAction::None => "Empty",
+            DeckAction::LaunchApp { .. } => "App",
+            DeckAction::Command { .. } => "Command",
+            DeckAction::Url { .. } => "URL",
+            DeckAction::Media { .. } => "Media",
+            DeckAction::SwitchPage { .. } => "Page",
+            DeckAction::HomeAssistant { .. } => "Home Assistant",
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        matches!(self, DeckAction::None)
+    }
+}
+
+pub const DECK_DEFAULT_COLOR: u32 = 0x202127;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeckKey {
+    pub label: String,
+    pub color: u32,
+    pub icon: Option<String>,
+    pub action: DeckAction,
+}
+
+impl Default for DeckKey {
+    fn default() -> Self {
+        Self {
+            label: String::new(),
+            color: DECK_DEFAULT_COLOR,
+            icon: None,
+            action: DeckAction::None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct HaTile {
+    pub entity_id: String,
+    pub label: String,
+    /// Optional accent override (0 means use the domain's default accent color).
+    pub color: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -209,6 +332,10 @@ pub struct Settings {
     pub h24: bool,
     pub seconds: bool,
     pub fill: bool,
+    pub deck_cols: u8,
+    pub deck_rows: u8,
+    pub deck_keys: Vec<DeckKey>,
+    pub ha_tiles: Vec<HaTile>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -221,7 +348,28 @@ impl Default for Settings {
             h24: true,
             seconds: false,
             fill: true,
+            deck_cols: 4,
+            deck_rows: 2,
+            deck_keys: Vec::new(),
+            ha_tiles: Vec::new(),
         }
+    }
+}
+
+impl Settings {
+    pub fn deck_dims(&self) -> (usize, usize) {
+        let cols = (self.deck_cols as usize).clamp(1, 8);
+        let rows = (self.deck_rows as usize).clamp(1, 4);
+        (cols, rows)
+    }
+    pub fn deck_slot(&self, index: usize) -> DeckKey {
+        self.deck_keys.get(index).cloned().unwrap_or_default()
+    }
+    pub fn deck_slot_mut(&mut self, index: usize) -> &mut DeckKey {
+        if self.deck_keys.len() <= index {
+            self.deck_keys.resize_with(index + 1, DeckKey::default);
+        }
+        &mut self.deck_keys[index]
     }
 }
 
@@ -406,6 +554,51 @@ impl Layout {
             p.widgets.retain(|w| w.id != id);
         }
     }
+    /// Convert a drag insertion gap (`0..=len`, between page pills) into the
+    /// destination page index for `move_page`, or `None` when dropping there
+    /// would keep `from` in place.
+    pub fn gap_to_target(from: usize, gap: usize, len: usize) -> Option<usize> {
+        if from >= len || gap > len || gap == from || gap == from + 1 {
+            return None;
+        }
+        Some(if gap < from { gap } else { gap - 1 })
+    }
+    /// Reorder page `from` to index `to`, remapping `active_page` and any
+    /// Stream Deck `SwitchPage` actions so they follow their target pages.
+    pub fn move_page(&mut self, from: usize, to: usize) -> Option<usize> {
+        let len = self.pages.len();
+        if from >= len || to >= len || from == to {
+            return None;
+        }
+        let page = self.pages.remove(from);
+        self.pages.insert(to, page);
+        let remap = |idx: usize| -> usize {
+            if idx == from {
+                to
+            } else if from < to && idx > from && idx <= to {
+                idx - 1
+            } else if to < from && idx >= to && idx < from {
+                idx + 1
+            } else {
+                idx
+            }
+        };
+        if self.active_page < len {
+            self.active_page = remap(self.active_page);
+        }
+        for pg in &mut self.pages {
+            for w in &mut pg.widgets {
+                for key in &mut w.settings.deck_keys {
+                    if let DeckAction::SwitchPage { page } = &mut key.action
+                        && *page < len
+                    {
+                        *page = remap(*page);
+                    }
+                }
+            }
+        }
+        Some(to)
+    }
 }
 
 #[cfg(test)]
@@ -483,5 +676,59 @@ mod tests {
         l.remove(a);
         assert!(l.resize(b, Size::XL));
         assert_eq!(l.pages[0].widgets[0].slot, 0);
+    }
+
+    #[test]
+    fn move_page_reorders_and_remaps_references() {
+        let mut l = Layout {
+            pages: vec![Page::default(), Page::default(), Page::default()],
+            active_page: 2,
+            ..Default::default()
+        };
+        let a = l.add(0, 0, Kind::FlipClock).unwrap();
+        let b = l.add(1, 0, Kind::Media).unwrap();
+        let c = l.add(2, 0, Kind::StreamDeck).unwrap();
+        l.widget_mut(c).unwrap().settings.deck_keys.push(DeckKey {
+            label: "Go P1".into(),
+            action: DeckAction::SwitchPage { page: 0 },
+            ..Default::default()
+        });
+        l.widget_mut(c).unwrap().settings.deck_keys.push(DeckKey {
+            label: "Go P3".into(),
+            action: DeckAction::SwitchPage { page: 2 },
+            ..Default::default()
+        });
+
+        // Move Page 3 (index 2) before Page 1 (index 0) -> becomes Page 1.
+        assert_eq!(Layout::gap_to_target(2, 0, 3), Some(0));
+        assert_eq!(Layout::gap_to_target(2, 2, 3), None);
+        assert_eq!(Layout::gap_to_target(2, 3, 3), None);
+        assert_eq!(l.move_page(2, 0), Some(0));
+        assert_eq!(l.pages[0].widgets[0].id, c);
+        assert_eq!(l.pages[1].widgets[0].id, a);
+        assert_eq!(l.pages[2].widgets[0].id, b);
+        assert_eq!(l.active_page, 0);
+        // Old page 0 shifted to 1; old page 2 shifted to 0.
+        assert_eq!(
+            l.pages[0].widgets[0].settings.deck_keys[0].action,
+            DeckAction::SwitchPage { page: 1 }
+        );
+        assert_eq!(
+            l.pages[0].widgets[0].settings.deck_keys[1].action,
+            DeckAction::SwitchPage { page: 0 }
+        );
+
+        // Move Page 1 (index 0, holding c) after Page 3 (gap 3 -> index 2).
+        assert_eq!(Layout::gap_to_target(0, 3, 3), Some(2));
+        assert_eq!(Layout::gap_to_target(0, 2, 3), Some(1));
+        assert_eq!(Layout::gap_to_target(0, 0, 3), None);
+        assert_eq!(Layout::gap_to_target(0, 1, 3), None);
+        assert_eq!(l.move_page(0, 2), Some(2));
+        assert_eq!(l.pages[0].widgets[0].id, a);
+        assert_eq!(l.pages[1].widgets[0].id, b);
+        assert_eq!(l.pages[2].widgets[0].id, c);
+        assert_eq!(l.active_page, 2);
+        assert_eq!(l.move_page(1, 1), None);
+        assert_eq!(l.move_page(0, 9), None);
     }
 }

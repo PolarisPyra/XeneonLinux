@@ -25,6 +25,12 @@ pub enum Icon {
     Pause,
     Next,
     External,
+    StreamDeck,
+    HomeAssistant,
+    Terminal,
+    Lightbulb,
+    Power,
+    Layers,
 }
 
 impl Icon {
@@ -51,6 +57,12 @@ impl Icon {
             Icon::Pause => include_bytes!("../assets/icons/pause.svg"),
             Icon::Next => include_bytes!("../assets/icons/next.svg"),
             Icon::External => include_bytes!("../assets/icons/external.svg"),
+            Icon::StreamDeck => include_bytes!("../assets/icons/stream-deck.svg"),
+            Icon::HomeAssistant => include_bytes!("../assets/icons/home-assistant.svg"),
+            Icon::Terminal => include_bytes!("../assets/icons/terminal.svg"),
+            Icon::Lightbulb => include_bytes!("../assets/icons/lightbulb.svg"),
+            Icon::Power => include_bytes!("../assets/icons/power.svg"),
+            Icon::Layers => include_bytes!("../assets/icons/layers.svg"),
         }
     }
     /// Icon element at `size` pixels, tinted with `color`.
@@ -77,5 +89,19 @@ pub fn kind(kind: Kind) -> Icon {
         Kind::FlipClock => Icon::ClockFlip,
         Kind::AnalogClock => Icon::ClockAnalog,
         Kind::TwoSensors => Icon::Gauge,
+        Kind::StreamDeck => Icon::StreamDeck,
+        Kind::HomeAssistant => Icon::HomeAssistant,
     }
+}
+
+/// Render the live Home Assistant MDI icon for an entity (resolved from HA's
+/// `frontend/get_icons`, entity registry, Lovelace cards, and `attributes.icon`),
+/// falling back to the Home Assistant mark while offline or loading.
+pub fn ha_entity(ent: Option<&crate::ha::HaEntity>, size: f32, color: Rgba) -> Svg {
+    if let Some(name) = ent.and_then(crate::ha::HaEntity::mdi_icon_name)
+        && let Some(bytes) = crate::ha::mdi_svg(name)
+    {
+        return svg().data(&bytes).size(px(size)).text_color(color);
+    }
+    Icon::HomeAssistant.el(size, color)
 }
